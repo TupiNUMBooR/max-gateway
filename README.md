@@ -1,3 +1,5 @@
+<!-- README.md -->
+
 # MAX Gateway
 
 ![MAX Gateway](docs/banner.avif)
@@ -9,7 +11,7 @@
 ![Top Lang](https://img.shields.io/github/languages/top/TupiNUMBooR/max-gateway?logo=go)
 ![License](https://img.shields.io/github/license/TupiNUMBooR/max-gateway)
 
-[GitHub](https://github.com/TupiNUMBooR/max-gateway) | [GHCR](https://github.com/users/TupiNUMBooR/packages/container/package/max-gateway) | [Спецификация API](messenger-gateway.md)
+[GitHub](https://github.com/TupiNUMBooR/max-gateway) | [GHCR](https://github.com/users/TupiNUMBooR/packages/container/package/max-gateway) | [Спецификация API](docs/messenger-gateway.md)
 
 MAX Gateway подключает ваше приложение к боту в MAX. Через шлюз можно отправлять сообщения, файлы и кнопки. Входящие сообщения и нажатия кнопок шлюз передаёт вашему приложению HTTP-запросами. Токен бота хранится в шлюзе, а очередь входящих событий — в SQLite.
 
@@ -37,6 +39,7 @@ sequenceDiagram
 Добавьте шлюз в `compose.yml` рядом с приложением. В примере сервис приложения называется `app` и слушает порт `8080`.
 
 ```yaml
+# compose.yml
 services:
   max-gateway:
     image: ghcr.io/tupinumboor/max-gateway:latest
@@ -53,6 +56,7 @@ services:
 Рядом создайте `.env`:
 
 ```dotenv
+# .env
 MAX_BOT_TOKEN=your-max-bot-token
 DEBUG_LOGS=false
 ```
@@ -72,7 +76,13 @@ docker compose up -d max-gateway
 
 Compose подключит оба сервиса к общей сети проекта. Из контейнера приложения обращайтесь к `http://max-gateway:8080`.
 
-API работает без авторизации, поэтому держите его во внутренней сети. Сохраняйте каталог `./data` при обновлениях и выделяйте каждому экземпляру шлюза свой каталог данных.
+API работает без авторизации. Оставьте его доступным только в сети приложения. Сохраняйте каталог `./data` при обновлениях и выделяйте каждому экземпляру шлюза свой каталог данных.
+
+### Локальная проверка колбэков
+
+Корневой `compose.yml` рассчитан на разработку. Он публикует API на `127.0.0.1:8081` и отправляет события тестовому приёмнику на хосте через `host.docker.internal:8082`. В примере для приложения выше шлюз отправляет события напрямую сервису `app` в Docker-сети.
+
+Из корня репозитория запустите `bash tools/test-max-callback.sh`, чтобы слушать события от шлюза. Для самостоятельной проверки приёмника выполните `bash tools/test-max-callback.sh --send`. Скрипт читает URL из конфигурации Compose, запускает приёмник и проверяет два запроса через `curl`.
 
 ## API
 
@@ -130,7 +140,7 @@ curl -fsS http://max-gateway:8080/v1/messages \
 
 Ориентируйтесь на `error.code`. Например, при `attachment_too_large` и `delivery: "not_sent"` приложение может отправить только текст с новым ключом. Если исход `unknown`, сообщение могло дойти, поэтому автоматическая отправка текста может дать дубль.
 
-Схемы запросов, форматы вложений и таблица кодов ошибок описаны в [Messenger Gateway API v1](messenger-gateway.md).
+Схемы запросов, форматы вложений и таблица кодов ошибок описаны в [Messenger Gateway API v1](docs/messenger-gateway.md).
 
 ## Гарантии доставки
 

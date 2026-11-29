@@ -1,17 +1,19 @@
-# Git
+# .dockerignore
+
+## Git
 .git/
 
-# IDE & AI
+## IDE & AI
 .vscode/
 .idea/
 .agents/
 .codex/
 
-# Runtime
+## Runtime
 .env
 data/
 
-# User files
+## User files
 user/
 *.zip
 NEXT.md
