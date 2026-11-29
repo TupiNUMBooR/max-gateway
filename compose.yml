@@ -16,6 +16,6 @@ services:
     volumes:
       - ./data:/data
     ports:
-      - "127.0.0.1:8081:8080"
+      - "127.0.0.1:17011:8080"
     extra_hosts:
       - "host.docker.internal:host-gateway"

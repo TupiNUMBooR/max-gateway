@@ -2,7 +2,8 @@
 # test-max-callback.sh
 # Run from the project root. The callback URL comes from compose.yml.
 # Usage: test-max-callback.sh [--send]
-# --send starts the listener, sends test callbacks, and stops the listener.
+# --send calls the running gateway. The listener stays up until Ctrl+C.
+# Optional .env settings: TEST_CHAT_ID, TEST_GATEWAY_URL, TEST_INTERACTION_ID.
 set -euo pipefail
 
 if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
@@ -11,6 +12,8 @@ if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
 fi
 
 [[ $# -eq 0 || ( $# -eq 1 && "$1" == --send ) ]] || { echo "Unexpected arguments" >&2; exit 2; }
+source ./.env
+
 callback_url=$(docker compose -f compose.yml config --format json | python3 -c '
 import json
 import sys
@@ -25,10 +28,11 @@ port=${BASH_REMATCH[3]:-80}
 (( 10#$port >= 1 && 10#$port <= 65535 )) || { echo "Invalid callback port: $port" >&2; exit 2; }
 
 listen() {
-  exec python3 -u - "$port" <<'PY'
+  exec python3 -u - "$port" "${ready_file:-}" <<'PY'
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 import json
 import sys
 
@@ -89,55 +93,113 @@ class Handler(BaseHTTPRequestHandler):
 port = int(sys.argv[1])
 with HTTPServer(("0.0.0.0", port), Handler) as server:
     print(f"Listening on :{port}/v1/events/messenger")
-    server.serve_forever()
+    if sys.argv[2]:
+        Path(sys.argv[2]).touch()
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        sys.exit(130)
 PY
 }
 
-if [[ "${1:-}" == --send ]]; then
-  url="http://127.0.0.1:$port/v1/events/messenger"
-  workdir=$(mktemp -d)
-  server_pid=
-  cleanup() {
-    if [[ -n "$server_pid" ]]; then
-      kill "$server_pid" 2>/dev/null || true
-      wait "$server_pid" 2>/dev/null || true
-    fi
-    cat -- "$workdir/server.log"
-    rm -rf -- "$workdir"
-  }
-  trap cleanup EXIT
-  trap 'exit 130' INT
-  trap 'exit 143' TERM
-  listen >"$workdir/server.log" 2>&1 &
-  server_pid=$!
-  for ((attempt = 0; attempt < 100; attempt++)); do
-    if grep -q '^Listening on ' "$workdir/server.log"; then
-      break
-    fi
-    kill -0 "$server_pid" 2>/dev/null || break
-    sleep 0.05
-  done
-  grep -q '^Listening on ' "$workdir/server.log" || {
-    echo 'Callback listener failed to start' >&2
-    exit 1
-  }
-  fixture="$workdir/hello.txt"
-  printf 'Hello from Bash!\n' >"$fixture"
-
-  echo 'Sending button_pressed (JSON)...'
-  status=$(curl -fsS --max-time 10 -o /dev/null -w '%{http_code}' "$url" \
-    -H 'Content-Type: application/json' \
-    --data-binary '{"type":"button_pressed","gateway_id":"test-max","event_id":"test-1","chat_id":"chat-42","user_id":"user-17","interaction_id":"test-click","payload":"buy:5000"}')
-  [[ "$status" == 204 ]] || { echo "Expected 204, got $status" >&2; exit 1; }
-
-  echo 'Sending message_received with a file (multipart)...'
-  event='{"type":"message_received","gateway_id":"test-max","event_id":"test-2","chat_id":"chat-42","user_id":"user-17","message_id":"test-msg","text":"Hello!","attachments":[{"part":"file_1","filename":"hello.txt","content_type":"text/plain"}]}'
-  status=$(curl -fsS --max-time 10 -o /dev/null -w '%{http_code}' "$url" \
-    --form "event=$event;type=application/json" \
-    --form "file_1=@$fixture;filename=hello.txt;type=text/plain")
-  [[ "$status" == 204 ]] || { echo "Expected 204, got $status" >&2; exit 1; }
-  echo 'Both callbacks returned 204.'
-  exit
+if [[ $# -eq 0 ]]; then
+  listen
 fi
 
-listen
+workdir=$(mktemp -d)
+ready_file="$workdir/ready"
+server_pid=
+cleanup() {
+  if [[ -n "$server_pid" ]]; then
+    kill "$server_pid" 2>/dev/null || true
+    wait "$server_pid" 2>/dev/null || true
+  fi
+  rm -rf -- "$workdir"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+listen &
+server_pid=$!
+for ((attempt = 0; attempt < 100; attempt++)); do
+  [[ -f "$ready_file" ]] && break
+  kill -0 "$server_pid" 2>/dev/null || break
+  sleep 0.05
+done
+[[ -f "$ready_file" ]] || { echo 'Callback listener failed to start' >&2; exit 1; }
+
+gateway="${TEST_GATEWAY_URL:-http://127.0.0.1:17011}"
+chat_id="${TEST_CHAT_ID:-}"
+if [[ -z "$chat_id" ]]; then
+  printf 'Напиши боту в MAX и введи chat_id из колбэка: ' >&2
+  read -r chat_id || chat_id=
+fi
+
+request() {
+  local method="$1" path="$2"
+  shift 2
+  printf '\n%s %s\n' "$method" "$path" >&2
+  curl -sS --max-time 30 -X "$method" "${gateway%/}$path" "$@" \
+    -o "$workdir/response.json" -w 'HTTP %{http_code}\n' >&2 || return
+  cat -- "$workdir/response.json"
+  printf '\n'
+}
+
+send_json() {
+  request POST /v1/messages \
+    -H 'Content-Type: application/json' \
+    -H "Idempotency-Key: $run_id-$1" \
+    --data-binary "$2"
+}
+
+if [[ "$chat_id" =~ ^-?[0-9]+$ ]]; then
+  run_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
+
+  request POST "/v1/chats/$chat_id/typing" || true
+  request POST "/v1/chats/$chat_id/seen" || true
+
+  text_message=$(printf '{"chat_id":"%s","text":"MAX Gateway smoke test"}' "$chat_id")
+  response=$(send_json text "$text_message") || response=
+  printf '%s\n' "$response"
+
+  buttons=$(printf '{"chat_id":"%s","text":"Нажми тестовую кнопку","buttons":[[{"type":"action","text":"Тест callback","payload":"test:%s"},{"type":"link","text":"Ссылка","url":"https://example.org"}]]}' "$chat_id" "$run_id")
+  send_json buttons "$buttons" || true
+
+  fixture="$workdir/hello.txt"
+  printf 'Hello from MAX Gateway smoke test!\n' >"$fixture"
+  message=$(printf '{"chat_id":"%s","text":"Тест файла","attachments":[{"part":"file_1","filename":"hello.txt","content_type":"text/plain"}]}' "$chat_id")
+  request POST /v1/messages -H "Idempotency-Key: $run_id-file" \
+    --form "message=$message;type=application/json" \
+    --form "file_1=@$fixture;filename=hello.txt;type=text/plain" || true
+
+  message_id=$(python3 -c '
+import json, sys
+from urllib.parse import quote
+try:
+    print(quote(json.load(sys.stdin)["message_ids"][0], safe=""))
+except (ValueError, KeyError, IndexError, TypeError):
+    pass
+' <<< "$response")
+  if [[ -n "$message_id" ]]; then
+    reply=$(python3 -c 'import json, sys; print(json.dumps({"chat_id": sys.argv[1], "reply_to": json.loads(sys.argv[2])["message_ids"][0], "text": "Тест ответа на сообщение"}))' "$chat_id" "$response")
+    send_json reply "$reply" || true
+    path="/v1/chats/$chat_id/messages/$message_id"
+    request PATCH "$path" -H 'Content-Type: application/json' \
+      --data-binary '{"text":"MAX Gateway smoke test — edited"}' || true
+    request DELETE "$path" || true
+  else
+    echo 'Шлюз не вернул message_id для правки и удаления.' >&2
+  fi
+
+  if [[ -n "${TEST_INTERACTION_ID:-}" ]]; then
+    interaction_id=$(python3 -c 'import sys; from urllib.parse import quote; print(quote(sys.argv[1], safe=""))' "$TEST_INTERACTION_ID")
+    request POST "/v1/interactions/$interaction_id/answer" \
+      -H 'Content-Type: application/json' --data-binary '{"text":"Тест уведомления"}' || true
+  fi
+else
+  echo 'Нужен числовой chat_id для отправки. Приёмник продолжает работу.' >&2
+fi
+
+echo 'Приёмник продолжает работу. Для остановки нажми Ctrl+C.'
+wait "$server_pid"
