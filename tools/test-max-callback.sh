@@ -1,9 +1,74 @@
 #!/usr/bin/env bash
 # test-max-callback.sh
-# Listen for Messenger Gateway v1 callbacks on the Docker host.
+# Run from the project root with MESSENGER_CALLBACK_URL set in ./.env.
+# Usage: test-max-callback.sh [--send]
+# --send starts the listener, sends test callbacks, and stops the listener.
 set -euo pipefail
 
-exec python3 -u - "${1:-8082}" <<'PY'
+if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+  cat -- "${BASH_SOURCE[0]}"
+  exit
+fi
+
+source ./.env
+
+[[ $# -eq 0 || ( $# -eq 1 && "$1" == --send ) ]] || { echo "Unexpected arguments" >&2; exit 2; }
+: "${MESSENGER_CALLBACK_URL:?Set MESSENGER_CALLBACK_URL in ./.env}"
+if [[ ! "$MESSENGER_CALLBACK_URL" =~ ^http://(host\.docker\.internal|localhost|127\.0\.0\.1)(:([0-9]{1,5}))?/v1/events/messenger$ ]]; then
+  echo 'Expected a local HTTP MESSENGER_CALLBACK_URL ending in /v1/events/messenger' >&2
+  exit 2
+fi
+port=${BASH_REMATCH[3]:-80}
+(( 10#$port >= 1 && 10#$port <= 65535 )) || { echo "Invalid callback port: $port" >&2; exit 2; }
+
+if [[ "${1:-}" == --send ]]; then
+  url="http://127.0.0.1:$port/v1/events/messenger"
+  workdir=$(mktemp -d)
+  server_pid=
+  cleanup() {
+    if [[ -n "$server_pid" ]]; then
+      kill "$server_pid" 2>/dev/null || true
+      wait "$server_pid" 2>/dev/null || true
+    fi
+    cat -- "$workdir/server.log"
+    rm -rf -- "$workdir"
+  }
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  bash "${BASH_SOURCE[0]}" >"$workdir/server.log" 2>&1 &
+  server_pid=$!
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    if grep -q '^Listening on ' "$workdir/server.log"; then
+      break
+    fi
+    kill -0 "$server_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  grep -q '^Listening on ' "$workdir/server.log" || {
+    echo 'Callback listener failed to start' >&2
+    exit 1
+  }
+  fixture="$workdir/hello.txt"
+  printf 'Hello from Bash!\n' >"$fixture"
+
+  echo 'Sending button_pressed (JSON)...'
+  status=$(curl -fsS --max-time 10 -o /dev/null -w '%{http_code}' "$url" \
+    -H 'Content-Type: application/json' \
+    --data-binary '{"type":"button_pressed","gateway_id":"test-max","event_id":"test-1","chat_id":"chat-42","user_id":"user-17","interaction_id":"test-click","payload":"buy:5000"}')
+  [[ "$status" == 204 ]] || { echo "Expected 204, got $status" >&2; exit 1; }
+
+  echo 'Sending message_received with a file (multipart)...'
+  event='{"type":"message_received","gateway_id":"test-max","event_id":"test-2","chat_id":"chat-42","user_id":"user-17","message_id":"test-msg","text":"Hello!","attachments":[{"part":"file_1","filename":"hello.txt","content_type":"text/plain"}]}'
+  status=$(curl -fsS --max-time 10 -o /dev/null -w '%{http_code}' "$url" \
+    --form "event=$event;type=application/json" \
+    --form "file_1=@$fixture;filename=hello.txt;type=text/plain")
+  [[ "$status" == 204 ]] || { echo "Expected 204, got $status" >&2; exit 1; }
+  echo 'Both callbacks returned 204.'
+  exit
+fi
+
+exec python3 -u - "$port" <<'PY'
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, HTTPServer
