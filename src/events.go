@@ -1,0 +1,384 @@
+// events.go
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"mime"
+	"mime/multipart"
+	"net/textproto"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"time"
+
+	"max-gateway/logger"
+)
+
+type maxMessage struct {
+	Recipient struct {
+		ChatID   json.Number `json:"chat_id"`
+		ChatType string      `json:"chat_type"`
+	}
+	Sender struct {
+		UserID json.Number `json:"user_id"`
+	}
+	Body struct {
+		MID         string
+		Seq         json.Number
+		Text        *string
+		Attachments []maxAttachment
+	}
+	Link struct {
+		Type    string
+		Message struct{ MID string }
+	}
+}
+
+type maxUpdate struct {
+	Type      string `json:"update_type"`
+	Timestamp int64
+	ChatID    json.Number `json:"chat_id"`
+	MessageID string      `json:"message_id"`
+	PostID    string      `json:"post_id"`
+	Message   maxMessage
+	Callback  struct {
+		ID      string `json:"callback_id"`
+		Payload string
+		User    struct {
+			UserID json.Number `json:"user_id"`
+		}
+	}
+}
+
+type event struct {
+	Type          string      `json:"type"`
+	GatewayID     string      `json:"gateway_id"`
+	EventID       string      `json:"event_id"`
+	ChatID        string      `json:"chat_id"`
+	ChatType      string      `json:"chat_type,omitempty"`
+	UserID        string      `json:"user_id,omitempty"`
+	MessageID     string      `json:"message_id,omitempty"`
+	Text          *string     `json:"text,omitempty"`
+	ReplyTo       string      `json:"reply_to,omitempty"`
+	InteractionID string      `json:"interaction_id,omitempty"`
+	Payload       *string     `json:"payload,omitempty"`
+	Attachments   *[]filePart `json:"attachments,omitempty"`
+}
+
+type queuedUpdate struct {
+	event event
+	raw   []byte
+}
+
+func normalize(gateway string, u maxUpdate) (event, bool) {
+	msg := u.Message
+	ev := event{GatewayID: gateway, ChatID: msg.Recipient.ChatID.String(), MessageID: msg.Body.MID}
+	if ev.ChatID == "" {
+		ev.ChatID = u.ChatID.String()
+	}
+	switch msg.Recipient.ChatType {
+	case "dialog":
+		ev.ChatType = "dialog"
+	case "chat", "group":
+		ev.ChatType = "group"
+	case "channel":
+		ev.ChatType = "channel"
+	}
+	switch u.Type {
+	case "message_created", "message_edited":
+		if ev.MessageID == "" {
+			return ev, false
+		}
+		ev.Type = "message_received"
+		identity := ev.MessageID
+		ev.Text = msg.Body.Text
+		if u.Type == "message_edited" {
+			ev.Type = "message_edited"
+			identity += ":" + strconv.FormatInt(u.Timestamp, 10)
+			if ev.Text == nil {
+				empty := ""
+				ev.Text = &empty
+			}
+		}
+		ev.EventID = ev.Type + ":" + digestString(identity)
+		ev.UserID = msg.Sender.UserID.String()
+		if msg.Link.Type == "reply" {
+			ev.ReplyTo = msg.Link.Message.MID
+		}
+	case "message_removed":
+		ev.Type = "message_deleted"
+		ev.MessageID = u.MessageID
+		if ev.MessageID == "" {
+			ev.MessageID = u.PostID
+		}
+		if ev.MessageID == "" {
+			return ev, false
+		}
+		ev.EventID = ev.Type + ":" + digestString(ev.MessageID)
+	case "message_callback":
+		ev.Type = "button_pressed"
+		ev.InteractionID = u.Callback.ID
+		ev.UserID = u.Callback.User.UserID.String()
+		ev.Payload = &u.Callback.Payload
+		if ev.InteractionID == "" || ev.UserID == "" {
+			return ev, false
+		}
+		ev.EventID = ev.Type + ":" + digestString(ev.InteractionID)
+	default:
+		return ev, false
+	}
+	return ev, ev.ChatID != ""
+}
+
+func pause(ctx context.Context, d time.Duration) bool {
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (s *service) poll(ctx context.Context) {
+	for ctx.Err() == nil {
+		if err := s.pollOnce(ctx); err != nil && ctx.Err() == nil {
+			logger.Error("MAX polling failed: %v", err)
+			pause(ctx, 3*time.Second)
+		}
+	}
+}
+
+func (s *service) pollOnce(ctx context.Context) error {
+	marker, err := s.store.marker(ctx)
+	if err != nil {
+		return err
+	}
+	q := url.Values{"timeout": {"30"}, "limit": {"100"}, "types": {"message_created,message_edited,message_removed,message_callback"}}
+	if marker != "" {
+		q.Set("marker", marker)
+	}
+	res := s.max.call(ctx, "GET", "/updates", q, nil)
+	if !res.ok() {
+		return fmt.Errorf("MAX updates HTTP %d", res.status)
+	}
+	var batch struct {
+		Marker  json.Number
+		Updates []json.RawMessage
+	}
+	if json.Unmarshal(res.body, &batch) != nil || batch.Updates == nil {
+		return errors.New("unexpected MAX updates response")
+	}
+	updates := make([]queuedUpdate, 0, len(batch.Updates))
+	for _, raw := range batch.Updates {
+		var u maxUpdate
+		if json.Unmarshal(raw, &u) != nil {
+			logger.Error("invalid MAX update")
+			continue
+		}
+		if ev, ok := normalize(s.gatewayID, u); ok {
+			updates = append(updates, queuedUpdate{ev, raw})
+		} else {
+			logger.Debug("skipped MAX update type=%q", u.Type)
+		}
+	}
+	if err = s.store.ingest(ctx, batch.Marker.String(), updates); err != nil {
+		return err
+	}
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+	if len(updates) == 0 && (batch.Marker.String() == marker || batch.Marker == "") {
+		pause(ctx, 250*time.Millisecond)
+	}
+	return nil
+}
+
+func (s *service) deliver(ctx context.Context) {
+	for ctx.Err() == nil {
+		err := s.deliverOnce(ctx)
+		if err == nil {
+			continue
+		}
+		if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
+			logger.Error("callback queue: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-s.wake:
+		case <-time.After(time.Second):
+		}
+	}
+}
+
+func (s *service) deliverOnce(ctx context.Context) error {
+	var seq int64
+	var id, media string
+	var attempts int
+	var raw, body []byte
+	err := s.store.QueryRowContext(ctx, `SELECT seq,id,source,body,COALESCE(content_type,''),attempts
+ FROM events e WHERE state='pending' AND due<=? AND NOT EXISTS (
+ SELECT 1 FROM events earlier WHERE earlier.chat=e.chat AND earlier.state='pending' AND earlier.seq<e.seq
+ ) ORDER BY seq LIMIT 1`, time.Now().Unix()).Scan(&seq, &id, &raw, &body, &media, &attempts)
+	if err != nil {
+		return err
+	}
+	if media == "" {
+		var u maxUpdate
+		if err := json.Unmarshal(raw, &u); err != nil {
+			return err
+		}
+		ev, ok := normalize(s.gatewayID, u)
+		if ok {
+			body, media, err = s.prepareEvent(ctx, ev, u.Message.Body.Attachments)
+		}
+		if err != nil {
+			return err
+		}
+		if media == "" {
+			_, err = s.store.ExecContext(ctx, "UPDATE events SET state='skipped',source=NULL WHERE seq=?", seq)
+			return err
+		}
+		if _, err = s.store.ExecContext(ctx, "UPDATE events SET body=?,content_type=?,source=NULL WHERE seq=?", body, media, seq); err != nil {
+			return err
+		}
+	}
+	res := s.max.request(ctx, "POST", s.callback, media, bytes.NewReader(body), false, 64<<10)
+	if res.status == 204 {
+		_, err = s.store.ExecContext(ctx, "UPDATE events SET state='delivered',body=NULL,content_type=NULL WHERE seq=?", seq)
+	} else if res.status == 0 || res.status == 429 || res.status >= 500 {
+		delay := max(1<<min(attempts, 8), retryAfter(res.header.Get("Retry-After")))
+		logger.Error("callback retry event=%s HTTP=%d", id, res.status)
+		_, err = s.store.ExecContext(ctx, "UPDATE events SET attempts=attempts+1,due=? WHERE seq=?", time.Now().Unix()+int64(delay), seq)
+	} else {
+		logger.Error("callback rejected event=%s HTTP=%d", id, res.status)
+		_, err = s.store.ExecContext(ctx, "UPDATE events SET state='rejected' WHERE seq=?", seq)
+	}
+	return err
+}
+
+func (s *service) prepareEvent(ctx context.Context, ev event, attachments []maxAttachment) ([]byte, string, error) {
+	files := make([]filePart, 0)
+	failed := false
+	var total int
+	for i, a := range attachments {
+		if a.Type == "inline_keyboard" || a.Type == "location" || a.Type == "contact" || a.Type == "share" {
+			continue
+		}
+		f, ok := s.download(ctx, a, i)
+		if !ok || total+len(f.data) > maxBody-maxJSON {
+			failed = true
+			logger.Error("attachment download failed event=%s attachment_index=%d", ev.EventID, i)
+			continue
+		}
+		total += len(f.data)
+		files = append(files, f)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	if ev.Type == "message_edited" && failed {
+		files = nil
+	}
+	if ev.Type == "message_received" && len(files) == 0 && (ev.Text == nil || *ev.Text == "") {
+		return nil, "", nil
+	}
+	if len(files) > 0 || (ev.Type == "message_edited" && !failed) {
+		ev.Attachments = &files
+	}
+	raw, err := json.Marshal(ev)
+	if err != nil {
+		return nil, "", err
+	}
+	if len(files) == 0 {
+		return raw, "application/json", nil
+	}
+	var out bytes.Buffer
+	writer := multipart.NewWriter(&out)
+	header := textproto.MIMEHeader{}
+	header.Set("Content-Disposition", `form-data; name="event"`)
+	header.Set("Content-Type", "application/json")
+	p, err := writer.CreatePart(header)
+	if err != nil {
+		return nil, "", err
+	}
+	if _, err = p.Write(raw); err != nil {
+		return nil, "", err
+	}
+	for _, f := range files {
+		header := textproto.MIMEHeader{}
+		header.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": f.Part, "filename": f.Filename}))
+		header.Set("Content-Type", f.ContentType)
+		part, err := writer.CreatePart(header)
+		if err != nil {
+			return nil, "", err
+		}
+		if _, err = part.Write(f.data); err != nil {
+			return nil, "", err
+		}
+	}
+	if err = writer.Close(); err != nil {
+		return nil, "", err
+	}
+	return out.Bytes(), writer.FormDataContentType(), nil
+}
+
+func (s *service) download(ctx context.Context, a maxAttachment, index int) (filePart, bool) {
+	var payload struct{ URL, Token, Filename string }
+	if json.Unmarshal(a.Payload, &payload) != nil {
+		return filePart{}, false
+	}
+	if payload.URL == "" && a.Type == "video" && payload.Token != "" {
+		info := s.max.call(ctx, "GET", "/videos/"+url.PathEscape(payload.Token), nil, nil)
+		var video struct{ URLs map[string]string }
+		if info.ok() && json.Unmarshal(info.body, &video) == nil {
+			for _, quality := range []string{"mp4_1080", "mp4_720", "mp4_480", "mp4_360", "mp4_240", "mp4_144"} {
+				if video.URLs[quality] != "" {
+					payload.URL = video.URLs[quality]
+					break
+				}
+			}
+		}
+	}
+	if !validMediaURL(payload.URL) {
+		return filePart{}, false
+	}
+	for attempt := 0; attempt < 3; attempt++ {
+		fetch, cancel := context.WithTimeout(ctx, 12*time.Second)
+		res := s.max.request(fetch, "GET", payload.URL, "", nil, false, maxFile)
+		cancel()
+		if res.ok() {
+			contentType, _, _ := mime.ParseMediaType(res.header.Get("Content-Type"))
+			if contentType == "" {
+				contentType = "application/octet-stream"
+			}
+			name := a.Filename
+			if name == "" {
+				name = payload.Filename
+			}
+			if name == "" {
+				u, _ := url.Parse(payload.URL)
+				name = path.Base(u.Path)
+			}
+			name = path.Base(strings.ReplaceAll(name, "\\", "/"))
+			if name == "." || name == ".." || name == "/" || strings.ContainsAny(name, "\r\n\x00") {
+				name = fmt.Sprintf("attachment-%d", index+1)
+			}
+			size := int64(len(res.body))
+			return filePart{Part: fmt.Sprintf("file_%d", index+1), Filename: name, ContentType: contentType, SizeBytes: &size, data: res.body}, true
+		}
+		if errors.Is(res.err, errLimit) || attempt == 2 || !pause(ctx, time.Duration(1<<attempt)*time.Second) {
+			break
+		}
+	}
+	return filePart{}, false
+}

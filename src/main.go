@@ -1,0 +1,80 @@
+// main.go
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"max-gateway/logger"
+)
+
+var version = "dev"
+
+func run() error {
+	token := os.Getenv("MAX_BOT_TOKEN")
+	id := os.Getenv("GATEWAY_ID")
+	callback := os.Getenv("MESSENGER_CALLBACK_URL")
+	if token == "" || id == "" || callback == "" {
+		return errors.New("MAX_BOT_TOKEN, GATEWAY_ID and MESSENGER_CALLBACK_URL are required")
+	}
+	base := os.Getenv("MAX_API_URL")
+	if base == "" {
+		base = "https://platform-api2.max.ru"
+	}
+	for _, value := range []string{base, callback} {
+		u, err := url.Parse(value)
+		if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil {
+			return errors.New("MAX_API_URL and MESSENGER_CALLBACK_URL must be HTTP(S) URLs")
+		}
+	}
+	store, err := openStore("/data/max-gateway.sqlite")
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	client := &http.Client{Timeout: 55 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	s := &service{store: store, max: maxClient{base: strings.TrimRight(base, "/"), token: token, http: client}, gatewayID: id, callback: callback, wake: make(chan struct{}, 1)}
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+	workers := make(chan struct{}, 2)
+	go func() { s.poll(ctx); workers <- struct{}{} }()
+	go func() { s.deliver(ctx); workers <- struct{}{} }()
+	server := &http.Server{Addr: ":8080", Handler: s.routes(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 60 * time.Second}
+	done := make(chan error, 1)
+	go func() { done <- server.ListenAndServe() }()
+	logger.Info("MAX Gateway %s listening on :8080", version)
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+	}
+	cancel()
+	shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
+	defer stop()
+	if e := server.Shutdown(shutdown); e != nil {
+		_ = server.Close()
+		if err == nil {
+			err = e
+		}
+	}
+	<-workers
+	<-workers
+	if errors.Is(err, http.ErrServerClosed) {
+		return nil
+	}
+	return err
+}
+
+func main() {
+	if err := run(); err != nil {
+		logger.Error("%s", fmt.Sprint(err))
+		os.Exit(1)
+	}
+}
