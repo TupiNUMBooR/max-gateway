@@ -133,6 +133,7 @@ CREATE TABLE IF NOT EXISTS callbacks_to_app (
  state TEXT NOT NULL DEFAULT 'pending', finished INTEGER NOT NULL DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS callbacks_pending ON callbacks_to_app(state,seq);
+CREATE INDEX IF NOT EXISTS callbacks_chat ON callbacks_to_app(state,chat,seq);
 CREATE TABLE IF NOT EXISTS sends_to_max (
  key TEXT PRIMARY KEY, digest TEXT NOT NULL, status INTEGER NOT NULL DEFAULT 0,
  body BLOB, finished INTEGER NOT NULL DEFAULT 0
@@ -169,4 +170,21 @@ func (s *storage) prune(ctx context.Context) error {
 	}
 	_, err := s.ExecContext(ctx, "DELETE FROM sends_to_max WHERE status<>0 AND finished<=?", now.Add(-s.sendRetention).Unix())
 	return err
+}
+
+func (s *storage) pendingChats(ctx context.Context) ([]string, error) {
+	rows, err := s.QueryContext(ctx, "SELECT chat FROM callbacks_to_app WHERE state='pending' GROUP BY chat ORDER BY min(seq)")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var chats []string
+	for rows.Next() {
+		var chat string
+		if err := rows.Scan(&chat); err != nil {
+			return nil, err
+		}
+		chats = append(chats, chat)
+	}
+	return chats, rows.Err()
 }

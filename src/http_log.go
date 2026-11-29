@@ -24,6 +24,8 @@ func httpOutcome(status int, err error) string {
 	var dns *net.DNSError
 	var failure net.Error
 	switch {
+	case errors.Is(err, errDownloadIdle), errors.Is(err, errDownloadBudget):
+		return err.Error()
 	case errors.Is(err, context.Canceled):
 		return "request canceled"
 	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &failure) && failure.Timeout():

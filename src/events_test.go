@@ -12,6 +12,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testStore(t *testing.T) *storage {
@@ -73,12 +74,15 @@ func TestPollAndDeliverUpdates(t *testing.T) {
 	}))
 	defer callback.Close()
 	s.callback, s.max.http = callback.URL, callback.Client()
-	for range len(want) + 1 {
-		if err := s.deliverOnce(ctx); err != nil {
+	for range len(want) {
+		if err := s.deliverOnce(ctx, "-42"); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := s.deliverOnce(ctx); !errors.Is(err, sql.ErrNoRows) || len(seen) != len(want) {
+	if err := s.deliverOnce(ctx, "7"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.deliverOnce(ctx, "-42"); !errors.Is(err, sql.ErrNoRows) || len(seen) != len(want) {
 		t.Fatalf("queue not drained as expected: %v, %d callbacks", err, len(seen))
 	}
 	for i, expected := range want {
@@ -153,7 +157,7 @@ func TestCallbackRejectedOrCanceled(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := s.deliverOnce(ctx); (tc.cancel && !errors.Is(err, context.Canceled)) || (!tc.cancel && err != nil) {
+			if err := s.deliverOnce(ctx, "42"); (tc.cancel && !errors.Is(err, context.Canceled)) || (!tc.cancel && err != nil) {
 				t.Fatal(err)
 			}
 			var state, body string
@@ -198,5 +202,78 @@ func TestEditEventWithUnavailableMedia(t *testing.T) {
 	cancel()
 	if _, _, err := s.prepareEvent(ctx, ev, []maxAttachment{a}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled callback preparation: %v", err)
+	}
+}
+
+func TestDeliveryRunsChatsIndependently(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	store := testStore(t)
+	_, err := store.Exec(`INSERT INTO callbacks_to_app(id,chat,body,content_type) VALUES
+ ('a1','1','a1','application/json'),('a2','1','a2','application/json'),('b1','2','b1','application/json')`)
+	if err != nil {
+		cancel()
+		t.Fatal(err)
+	}
+	entered := make(chan string, 3)
+	release := make(chan struct{})
+	s := service{store: store, callback: "https://app.test/events"}
+	s.max.http = &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+		defer r.Body.Close()
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return nil, err
+		}
+		id := string(body)
+		entered <- id
+		if id == "a1" {
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return nil, r.Context().Err()
+			}
+		}
+		return &http.Response{StatusCode: 204, Body: http.NoBody}, nil
+	})}
+	done := make(chan struct{})
+	go func() { defer close(done); s.deliver(ctx) }()
+	defer func() { cancel(); <-done }()
+	next := func() string {
+		t.Helper()
+		select {
+		case id := <-entered:
+			return id
+		case <-ctx.Done():
+			t.Fatal("callback timed out")
+			return ""
+		}
+	}
+	first, second := next(), next()
+	if !(first == "a1" && second == "b1" || first == "b1" && second == "a1") {
+		t.Fatalf("unexpected callbacks: %q, %q", first, second)
+	}
+	close(release)
+	if got := next(); got != "a2" {
+		t.Fatalf("expected a2 after release, got %q", got)
+	}
+}
+
+func TestMediaDownloadUsesItsOwnTimeout(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.WriteHeader(200)
+		w.(http.Flusher).Flush()
+		time.Sleep(25 * time.Millisecond)
+		_, _ = io.WriteString(w, "image data")
+	}))
+	defer upstream.Close()
+	client := upstream.Client()
+	client.Timeout = time.Millisecond
+	s := service{max: maxClient{http: client}}
+	data, failure := s.download(context.Background(), attachment("image", map[string]string{"url": upstream.URL}), 0)
+	if failure != "" || string(data.data) != "image data" {
+		t.Fatalf("download: %q (%s)", data.data, failure)
+	}
+	if client.Timeout != time.Millisecond {
+		t.Fatal("shared client timeout was changed")
 	}
 }

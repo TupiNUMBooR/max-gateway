@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"max-gateway/logger"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -51,6 +53,9 @@ func (m maxClient) request(ctx context.Context, method, endpoint, media string, 
 			return
 		}
 		details := ""
+		if label == "MAX | media download" {
+			details = fmt.Sprintf(", %d bytes", len(result.body))
+		}
 		if label == "MAX | /updates" && result.ok() {
 			var batch struct{ Updates []json.RawMessage }
 			if json.Unmarshal(result.body, &batch) == nil {
@@ -66,7 +71,22 @@ func (m maxClient) request(ctx context.Context, method, endpoint, media string, 
 		target, path, _ := strings.Cut(label, " | ")
 		logger.Debug("GATEWAY -> %s | %s %s -> %s (%s%s)", target, method, path, httpOutcome(result.status, result.err), time.Since(start).Round(time.Millisecond), details)
 	}()
+	client := m.http
+	download := label == "MAX | media download"
+	var stopIdle func()
+	var cancel context.CancelCauseFunc
+	if download {
+		copy := *client
+		copy.Timeout = 0
+		client = &copy
+		ctx, cancel = context.WithCancelCause(ctx)
+		defer cancel(nil)
+		stopIdle = downloadTimer(cancel)
+	}
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if stopIdle != nil {
+		defer stopIdle()
+	}
 	if err != nil {
 		return maxResult{err: err}
 	}
@@ -76,12 +96,34 @@ func (m maxClient) request(ctx context.Context, method, endpoint, media string, 
 	if media != "" {
 		req.Header.Set("Content-Type", media)
 	}
-	res, err := m.http.Do(req)
+	res, err := client.Do(req)
+	if stopIdle != nil {
+		stopIdle()
+	}
+	if download && errors.Is(context.Cause(ctx), errDownloadIdle) {
+		err = errDownloadIdle
+	}
 	if err != nil {
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
+		if download && errors.Is(err, context.DeadlineExceeded) {
+			err = errDownloadBudget
+		}
 		return maxResult{err: err}
 	}
 	defer res.Body.Close()
-	data, err := readLimited(res.Body, limit)
+	var reader io.Reader = res.Body
+	if download {
+		reader = downloadReader{reader: reader, cancel: cancel}
+	}
+	data, err := readLimited(reader, limit)
+	if download && errors.Is(context.Cause(ctx), errDownloadIdle) {
+		err = errDownloadIdle
+	}
+	if download && errors.Is(err, context.DeadlineExceeded) {
+		err = errDownloadBudget
+	}
 	return maxResult{status: res.StatusCode, header: res.Header, body: data, err: err}
 }
 
@@ -206,4 +248,30 @@ func validMediaURL(value string) bool {
 func chatNumber(value string) bool {
 	n, err := strconv.ParseInt(value, 10, 64)
 	return err == nil && strconv.FormatInt(n, 10) == value
+}
+
+var (
+	errDownloadIdle   = errors.New("download stalled for 15s")
+	errDownloadBudget = errors.New("2m download budget exhausted")
+)
+
+func downloadTimer(cancel context.CancelCauseFunc) func() {
+	done := make(chan struct{})
+	timer := time.AfterFunc(15*time.Second, func() { cancel(errDownloadIdle); close(done) })
+	return sync.OnceFunc(func() {
+		if !timer.Stop() {
+			<-done
+		}
+	})
+}
+
+type downloadReader struct {
+	reader io.Reader
+	cancel context.CancelCauseFunc
+}
+
+func (r downloadReader) Read(p []byte) (int, error) {
+	stop := downloadTimer(r.cancel)
+	defer stop()
+	return r.reader.Read(p)
 }

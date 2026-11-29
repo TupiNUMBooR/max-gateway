@@ -16,6 +16,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -33,6 +34,8 @@ type service struct {
 	max                 maxClient
 	gatewayID, callback string
 	wake                chan struct{}
+	payloadOnce         sync.Once
+	payloadSlots        chan struct{}
 }
 
 type apiError struct {
@@ -584,3 +587,15 @@ func retryAfter(value string) int {
 }
 
 func digestString(value string) string { return fmt.Sprintf("%x", sha256.Sum256([]byte(value))) }
+
+func (s *service) acquirePayload(ctx context.Context) bool {
+	s.payloadOnce.Do(func() { s.payloadSlots = make(chan struct{}, 4) })
+	select {
+	case s.payloadSlots <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (s *service) releasePayload() { <-s.payloadSlots }

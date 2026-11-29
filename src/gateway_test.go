@@ -105,8 +105,8 @@ func TestCallbacksKeepOrderAndRetry(t *testing.T) {
 	if marker, err := store.marker(ctx); err != nil || marker != "123" {
 		t.Fatalf("marker %q: %v", marker, err)
 	}
-	for range 3 {
-		if err = s.deliverOnce(ctx); err != nil {
+	for _, chat := range []string{"1", "1", "2"} {
+		if err = s.deliverOnce(ctx, chat); err != nil {
 			t.Fatal(err)
 		}
 	}

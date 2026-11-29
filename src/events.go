@@ -15,6 +15,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"max-gateway/logger"
@@ -204,6 +205,12 @@ func (s *service) pollOnce(ctx context.Context) error {
 }
 
 func (s *service) deliver(ctx context.Context) {
+	var workers sync.WaitGroup
+	defer workers.Wait()
+	var active sync.Map
+	finished := make(chan struct{}, 1)
+	tick := time.NewTicker(time.Second)
+	defer tick.Stop()
 	var pruneAt time.Time
 	for ctx.Err() == nil {
 		if time.Now().After(pruneAt) {
@@ -212,28 +219,60 @@ func (s *service) deliver(ctx context.Context) {
 			}
 			pruneAt = time.Now().Add(time.Hour)
 		}
-		err := s.deliverOnce(ctx)
-		if err == nil {
-			continue
+		chats, err := s.store.pendingChats(ctx)
+		if err != nil && ctx.Err() == nil {
+			logger.Error("Callback queue: %v", err)
 		}
-		if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
-			logger.Error("callback queue: %v", err)
+		for _, chat := range chats {
+			if _, exists := active.LoadOrStore(chat, struct{}{}); exists {
+				continue
+			}
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				defer func() {
+					active.Delete(chat)
+					select {
+					case finished <- struct{}{}:
+					default:
+					}
+				}()
+				for ctx.Err() == nil {
+					if err := s.deliverOnce(ctx, chat); err != nil {
+						if !errors.Is(err, sql.ErrNoRows) && ctx.Err() == nil {
+							logger.Error("Callback queue: %v", err)
+							pause(ctx, time.Second)
+						}
+						return
+					}
+				}
+			}()
 		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.wake:
-		case <-time.After(time.Second):
+		case <-finished:
+		case <-tick.C:
 		}
 	}
 }
 
-func (s *service) deliverOnce(ctx context.Context) error {
+func (s *service) deliverOnce(ctx context.Context, chat string) error {
+	if !s.acquirePayload(ctx) {
+		return ctx.Err()
+	}
+	held := true
+	defer func() {
+		if held {
+			s.releasePayload()
+		}
+	}()
 	var seq int64
 	var media string
 	var raw, body []byte
 	err := s.store.QueryRowContext(ctx, `SELECT seq,source,body,COALESCE(content_type,'')
- FROM callbacks_to_app WHERE state='pending' ORDER BY seq LIMIT 1`).Scan(&seq, &raw, &body, &media)
+ FROM callbacks_to_app WHERE state='pending' AND chat=? ORDER BY seq LIMIT 1`, chat).Scan(&seq, &raw, &body, &media)
 	if err != nil {
 		return err
 	}
@@ -269,8 +308,15 @@ func (s *service) deliverOnce(ctx context.Context) error {
 			}
 			delay := callbackRetryDelay(attempt, res.header.Get("Retry-After"))
 			logger.Error("Callback delivery failed: %s; retry in %ds", httpOutcome(res.status, res.err), delay)
-			if !pause(ctx, time.Duration(delay)*time.Second) {
+			body = nil
+			s.releasePayload()
+			held = false
+			if !pause(ctx, time.Duration(delay)*time.Second) || !s.acquirePayload(ctx) {
 				return ctx.Err()
+			}
+			held = true
+			if err := s.store.QueryRowContext(ctx, "SELECT body FROM callbacks_to_app WHERE seq=?", seq).Scan(&body); err != nil {
+				return err
 			}
 		default:
 			logger.Error("Callback rejected: %s", httpOutcome(res.status, res.err))
@@ -353,6 +399,8 @@ func (s *service) prepareEvent(ctx context.Context, ev event, attachments []maxA
 }
 
 func (s *service) download(ctx context.Context, a maxAttachment, index int) (filePart, string) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
 	var payload struct{ URL, Token, Filename string }
 	if json.Unmarshal(a.Payload, &payload) != nil {
 		return filePart{}, "download URL is missing or invalid"
@@ -374,9 +422,7 @@ func (s *service) download(ctx context.Context, a maxAttachment, index int) (fil
 	}
 	var failure string
 	for attempt := 0; attempt < 3; attempt++ {
-		fetch, cancel := context.WithTimeout(ctx, 12*time.Second)
-		res := s.max.request(fetch, "GET", payload.URL, "", nil, false, maxFile, "MAX | media download")
-		cancel()
+		res := s.max.request(ctx, "GET", payload.URL, "", nil, false, maxFile, "MAX | media download")
 		if res.ok() {
 			contentType, _, _ := mime.ParseMediaType(res.header.Get("Content-Type"))
 			if contentType == "" {
@@ -397,7 +443,7 @@ func (s *service) download(ctx context.Context, a maxAttachment, index int) (fil
 			size := int64(len(res.body))
 			return filePart{Part: fmt.Sprintf("file_%d", index+1), Filename: name, ContentType: contentType, SizeBytes: &size, data: res.body}, ""
 		}
-		failure = httpOutcome(res.status, res.err)
+		failure = fmt.Sprintf("%s, %d bytes downloaded", httpOutcome(res.status, res.err), len(res.body))
 		if errors.Is(res.err, errLimit) || attempt == 2 || !pause(ctx, time.Duration(1<<attempt)*time.Second) {
 			break
 		}
