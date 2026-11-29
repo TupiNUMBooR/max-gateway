@@ -90,6 +90,6 @@ func logIncoming(mux *http.ServeMux) http.Handler {
 		if response.status == 0 {
 			response.status = http.StatusOK
 		}
-		logger.Debug("APP %s %s -> HTTP %d (%s)", r.Method, pattern, response.status, time.Since(start).Round(time.Millisecond))
+		logger.Debug("APP -> GATEWAY | %s %s -> HTTP %d (%s)", r.Method, pattern, response.status, time.Since(start).Round(time.Millisecond))
 	})
 }

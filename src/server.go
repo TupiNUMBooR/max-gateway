@@ -330,7 +330,7 @@ func (s *service) send(w http.ResponseWriter, r *http.Request) {
 	}
 	save, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
-	if _, err = s.store.ExecContext(save, "UPDATE sends SET status=?,body=?,finished=? WHERE key=?", out.Status, out.bytes(), time.Now().Unix(), key); err != nil {
+	if _, err = s.store.ExecContext(save, "UPDATE sends_to_max SET status=?,body=?,finished=? WHERE key=?", out.Status, out.bytes(), time.Now().Unix(), key); err != nil {
 		logger.Error("could not save send result: %v", err)
 		problem(504, "delivery_unknown", "Could not save send result", "unknown").write(w, true)
 		return
@@ -362,7 +362,11 @@ func (s *service) sendMAX(ctx context.Context, req sendRequest) apiResult {
 		body["attachments"] = attachments
 	}
 	for attempt := 0; ; attempt++ {
-		res := s.max.call(ctx, "POST", "/messages", query("chat_id", req.ChatID), body)
+		delay := time.Duration(0)
+		if attempt < 3 {
+			delay = time.Duration(1<<attempt) * time.Second
+		}
+		res := s.max.call(ctx, "POST", "/messages", query("chat_id", req.ChatID), body, delay)
 		if res.ok() {
 			var reply struct{ Message maxMessage }
 			if json.Unmarshal(res.body, &reply) == nil && reply.Message.Body.MID != "" {
@@ -370,7 +374,7 @@ func (s *service) sendMAX(ctx context.Context, req sendRequest) apiResult {
 			}
 		}
 		if res.status == 400 && res.code() == "attachment.not.ready" {
-			if attempt < 3 && pause(ctx, time.Duration(1<<attempt)*time.Second) {
+			if delay > 0 && pause(ctx, delay) {
 				continue
 			}
 			return problem(502, "upstream_error", "MAX has not processed the attachment", "not_sent")

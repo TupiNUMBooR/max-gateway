@@ -204,7 +204,14 @@ func (s *service) pollOnce(ctx context.Context) error {
 }
 
 func (s *service) deliver(ctx context.Context) {
+	var pruneAt time.Time
 	for ctx.Err() == nil {
+		if time.Now().After(pruneAt) {
+			if err := s.store.prune(ctx); err != nil && ctx.Err() == nil {
+				logger.Error("Database cleanup failed: %v", err)
+			}
+			pruneAt = time.Now().Add(time.Hour)
+		}
 		err := s.deliverOnce(ctx)
 		if err == nil {
 			continue
@@ -224,12 +231,9 @@ func (s *service) deliver(ctx context.Context) {
 func (s *service) deliverOnce(ctx context.Context) error {
 	var seq int64
 	var media string
-	var attempts int
 	var raw, body []byte
-	err := s.store.QueryRowContext(ctx, `SELECT seq,source,body,COALESCE(content_type,''),attempts
- FROM events e WHERE state='pending' AND due<=? AND NOT EXISTS (
- SELECT 1 FROM events earlier WHERE earlier.chat=e.chat AND earlier.state='pending' AND earlier.seq<e.seq
- ) ORDER BY seq LIMIT 1`, time.Now().Unix()).Scan(&seq, &raw, &body, &media, &attempts)
+	err := s.store.QueryRowContext(ctx, `SELECT seq,source,body,COALESCE(content_type,'')
+ FROM callbacks_to_app WHERE state='pending' ORDER BY seq LIMIT 1`).Scan(&seq, &raw, &body, &media)
 	if err != nil {
 		return err
 	}
@@ -246,28 +250,34 @@ func (s *service) deliverOnce(ctx context.Context) error {
 			return err
 		}
 		if media == "" {
-			_, err = s.store.ExecContext(ctx, "UPDATE events SET state='skipped',source=NULL WHERE seq=?", seq)
+			_, err = s.store.ExecContext(ctx, "UPDATE callbacks_to_app SET state='skipped',source=NULL,finished=unixepoch() WHERE seq=?", seq)
 			return err
 		}
-		if _, err = s.store.ExecContext(ctx, "UPDATE events SET body=?,content_type=?,source=NULL WHERE seq=?", body, media, seq); err != nil {
+		if _, err = s.store.ExecContext(ctx, "UPDATE callbacks_to_app SET body=?,content_type=?,source=NULL WHERE seq=?", body, media, seq); err != nil {
 			return err
 		}
 	}
-	res := s.max.request(ctx, "POST", s.callback, media, bytes.NewReader(body), false, 64<<10, "CALLBACK /v1/events/messenger")
-	if res.status == 204 {
-		_, err = s.store.ExecContext(ctx, "UPDATE events SET state='delivered',body=NULL,content_type=NULL WHERE seq=?", seq)
-	} else if res.status == 0 || res.status == 429 || res.status >= 500 {
-		delay := callbackRetryDelay(attempts, res.header.Get("Retry-After"))
-		if ctx.Err() != nil {
-			return ctx.Err()
+	for attempt := 0; ; attempt = min(attempt+1, 6) {
+		res := s.max.request(ctx, "POST", s.callback, media, bytes.NewReader(body), false, 64<<10, "APP | /v1/events/messenger")
+		switch {
+		case res.status == 204:
+			_, err = s.store.ExecContext(ctx, "UPDATE callbacks_to_app SET state='delivered',body=NULL,content_type=NULL,finished=unixepoch() WHERE seq=?", seq)
+			return err
+		case res.status == 0 || res.status == 429 || res.status >= 500:
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			delay := callbackRetryDelay(attempt, res.header.Get("Retry-After"))
+			logger.Error("Callback delivery failed: %s; retry in %ds", httpOutcome(res.status, res.err), delay)
+			if !pause(ctx, time.Duration(delay)*time.Second) {
+				return ctx.Err()
+			}
+		default:
+			logger.Error("Callback rejected: %s", httpOutcome(res.status, res.err))
+			_, err = s.store.ExecContext(ctx, "UPDATE callbacks_to_app SET state='rejected',finished=unixepoch() WHERE seq=?", seq)
+			return err
 		}
-		logger.Error("Callback delivery failed: %s; retry in %ds", httpOutcome(res.status, res.err), delay)
-		_, err = s.store.ExecContext(ctx, "UPDATE events SET attempts=attempts+1,due=? WHERE seq=?", time.Now().Unix()+int64(delay), seq)
-	} else {
-		logger.Error("Callback rejected: %s", httpOutcome(res.status, res.err))
-		_, err = s.store.ExecContext(ctx, "UPDATE events SET state='rejected' WHERE seq=?", seq)
 	}
-	return err
 }
 
 func (s *service) prepareEvent(ctx context.Context, ev event, attachments []maxAttachment) ([]byte, string, error) {
@@ -365,7 +375,7 @@ func (s *service) download(ctx context.Context, a maxAttachment, index int) (fil
 	var failure string
 	for attempt := 0; attempt < 3; attempt++ {
 		fetch, cancel := context.WithTimeout(ctx, 12*time.Second)
-		res := s.max.request(fetch, "GET", payload.URL, "", nil, false, maxFile, "MAX media download")
+		res := s.max.request(fetch, "GET", payload.URL, "", nil, false, maxFile, "MAX | media download")
 		cancel()
 		if res.ok() {
 			contentType, _, _ := mime.ParseMediaType(res.header.Get("Content-Type"))

@@ -105,21 +105,13 @@ func TestCallbacksKeepOrderAndRetry(t *testing.T) {
 	if marker, err := store.marker(ctx); err != nil || marker != "123" {
 		t.Fatalf("marker %q: %v", marker, err)
 	}
-	for range 2 {
-		if err = s.deliverOnce(ctx); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if _, err = store.Exec("UPDATE events SET due=0"); err != nil {
-		t.Fatal(err)
-	}
-	for range 2 {
+	for range 3 {
 		if err = s.deliverOnce(ctx); err != nil {
 			t.Fatal(err)
 		}
 	}
 	got := seen[0].MessageID + seen[1].MessageID + seen[2].MessageID + seen[3].MessageID
-	if got != "acab" || bodies[0] != bodies[2] {
+	if got != "aabc" || bodies[0] != bodies[1] {
 		t.Fatalf("unexpected callback sequence %s", got)
 	}
 }
