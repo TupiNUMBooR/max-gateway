@@ -274,7 +274,7 @@ func (s *service) routes() http.Handler {
 	mux.HandleFunc("POST /v1/chats/{chat_id}/typing", s.action)
 	mux.HandleFunc("POST /v1/chats/{chat_id}/seen", s.action)
 	mux.HandleFunc("POST /v1/interactions/{interaction_id}/answer", s.answer)
-	return mux
+	return logIncoming(mux)
 }
 
 func (s *service) send(w http.ResponseWriter, r *http.Request) {
@@ -319,6 +319,15 @@ func (s *service) send(w http.ResponseWriter, r *http.Request) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
 	defer cancel()
 	out = s.sendMAX(ctx, req)
+	if out.Error != nil {
+		logger.Error("Send to MAX failed: %s (%s)", out.Error.Code, out.Error.Delivery)
+	} else {
+		buttons := 0
+		for _, row := range req.Buttons {
+			buttons += len(row)
+		}
+		logger.Info("Sent to MAX: message (attachments=%d, buttons=%d)", len(req.Attachments), buttons)
+	}
 	save, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
 	if _, err = s.store.ExecContext(save, "UPDATE sends SET status=?,body=?,finished=? WHERE key=?", out.Status, out.bytes(), time.Now().Unix(), key); err != nil {

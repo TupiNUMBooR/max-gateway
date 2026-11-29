@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -44,17 +45,24 @@ func run() error {
 	s := &service{store: store, max: maxClient{base: strings.TrimRight(base, "/"), token: token, http: client}, gatewayID: id, callback: callback, wake: make(chan struct{}, 1)}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
+	logger.Info("Starting max-gateway (version=%s)", version)
+	listener, err := net.Listen("tcp", ":8080")
+	if err != nil {
+		return err
+	}
+	defer listener.Close()
 	workers := make(chan struct{}, 2)
 	go func() { s.poll(ctx); workers <- struct{}{} }()
 	go func() { s.deliver(ctx); workers <- struct{}{} }()
 	server := &http.Server{Addr: ":8080", Handler: s.routes(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 60 * time.Second}
 	done := make(chan error, 1)
-	go func() { done <- server.ListenAndServe() }()
-	logger.Info("MAX Gateway %s listening on :8080", version)
+	go func() { done <- server.Serve(listener) }()
+	logger.Info("Listening inside container on :8080")
 	select {
 	case err = <-done:
 	case <-ctx.Done():
 	}
+	logger.Info("Shutting down max-gateway (version=%s)", version)
 	cancel()
 	shutdown, stop := context.WithTimeout(context.Background(), 10*time.Second)
 	defer stop()
@@ -66,6 +74,7 @@ func run() error {
 	}
 	<-workers
 	<-workers
+	logger.Info("Stopped max-gateway (version=%s)", version)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}

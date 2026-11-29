@@ -94,7 +94,7 @@ func TestCallbacksKeepOrderAndRetry(t *testing.T) {
 		if !ok {
 			t.Fatal("could not normalize message")
 		}
-		updates = append(updates, queuedUpdate{ev, raw})
+		updates = append(updates, queuedUpdate{event: ev, raw: raw})
 	}
 	if err = store.ingest(ctx, "123", updates); err != nil {
 		t.Fatal(err)

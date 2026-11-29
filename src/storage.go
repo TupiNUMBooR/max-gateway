@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"max-gateway/logger"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -59,9 +60,18 @@ func (s *storage) ingest(ctx context.Context, marker string, updates []queuedUpd
 		return err
 	}
 	defer tx.Rollback()
+	inserted := make([]queuedUpdate, 0, len(updates))
 	for _, u := range updates {
-		if _, err = tx.ExecContext(ctx, "INSERT OR IGNORE INTO events(id,chat,source) VALUES(?,?,?)", u.event.EventID, u.event.ChatID, u.raw); err != nil {
+		result, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO events(id,chat,source) VALUES(?,?,?)", u.event.EventID, u.event.ChatID, u.raw)
+		if err != nil {
 			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count > 0 {
+			inserted = append(inserted, u)
 		}
 	}
 	if marker != "" {
@@ -69,7 +79,17 @@ func (s *storage) ingest(ctx context.Context, marker string, updates []queuedUpd
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	for _, u := range inserted {
+		if u.event.Type == "message_received" || u.event.Type == "message_edited" {
+			logger.Info("Received from MAX: %s (attachments=%d)", eventLabel(u.event.Type), u.attachments)
+		} else {
+			logger.Info("Received from MAX: %s", eventLabel(u.event.Type))
+		}
+	}
+	return nil
 }
 
 func (s *storage) reserve(ctx context.Context, key, digest string) (bool, string, int, []byte, error) {

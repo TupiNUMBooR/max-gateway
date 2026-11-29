@@ -5,12 +5,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
+	"max-gateway/logger"
 	"mime/multipart"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type maxClient struct {
@@ -38,10 +41,24 @@ func (m maxClient) call(ctx context.Context, method, path string, query url.Valu
 	if len(query) > 0 {
 		endpoint += "?" + query.Encode()
 	}
-	return m.request(ctx, method, endpoint, "application/json", bytes.NewReader(data), true, 4<<20)
+	return m.request(ctx, method, endpoint, "application/json", bytes.NewReader(data), true, 4<<20, "MAX "+maxLogPath(path))
 }
 
-func (m maxClient) request(ctx context.Context, method, endpoint, media string, body io.Reader, auth bool, limit int64) maxResult {
+func (m maxClient) request(ctx context.Context, method, endpoint, media string, body io.Reader, auth bool, limit int64, label string) (result maxResult) {
+	start := time.Now()
+	defer func() {
+		if !logger.DebugEnabled() {
+			return
+		}
+		details := ""
+		if label == "MAX /updates" && result.ok() {
+			var batch struct{ Updates []json.RawMessage }
+			if json.Unmarshal(result.body, &batch) == nil {
+				details = fmt.Sprintf(", %d updates", len(batch.Updates))
+			}
+		}
+		logger.Debug("%s %s -> %s (%s%s)", method, label, httpOutcome(result.status, result.err), time.Since(start).Round(time.Millisecond), details)
+	}()
 	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
 	if err != nil {
 		return maxResult{err: err}
@@ -150,7 +167,7 @@ func (m maxClient) uploadFile(ctx context.Context, f filePart, kind string, res 
 		return maxAttachment{}, problem(500, "internal_error", "Could not encode file upload", "not_sent")
 	}
 	// The upload URL is issued by MAX and includes its own upload credentials.
-	res = m.request(ctx, "POST", init.URL, writer.FormDataContentType(), &body, true, 1<<20)
+	res = m.request(ctx, "POST", init.URL, writer.FormDataContentType(), &body, true, 1<<20, "MAX media upload")
 	if !res.ok() {
 		return maxAttachment{}, platformError(res, true)
 	}

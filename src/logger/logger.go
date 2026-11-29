@@ -9,9 +9,11 @@ import (
 
 var debugLogs = os.Getenv("DEBUG_LOGS") == "true"
 
+func DebugEnabled() bool { return debugLogs }
+
 func Debug(format string, args ...any) {
 	if debugLogs {
-		logf(format, args...)
+		logf("[DEBUG] "+format, args...)
 	}
 }
 

@@ -72,8 +72,9 @@ type event struct {
 }
 
 type queuedUpdate struct {
-	event event
-	raw   []byte
+	event       event
+	raw         []byte
+	attachments int
 }
 
 func normalize(gateway string, u maxUpdate) (event, bool) {
@@ -167,7 +168,7 @@ func (s *service) pollOnce(ctx context.Context) error {
 	}
 	res := s.max.call(ctx, "GET", "/updates", q, nil)
 	if !res.ok() {
-		return fmt.Errorf("MAX updates HTTP %d", res.status)
+		return fmt.Errorf("MAX updates: %s", httpOutcome(res.status, res.err))
 	}
 	var batch struct {
 		Marker  json.Number
@@ -184,7 +185,7 @@ func (s *service) pollOnce(ctx context.Context) error {
 			continue
 		}
 		if ev, ok := normalize(s.gatewayID, u); ok {
-			updates = append(updates, queuedUpdate{ev, raw})
+			updates = append(updates, queuedUpdate{event: ev, raw: raw, attachments: len(u.Message.Body.Attachments)})
 		} else {
 			logger.Debug("skipped MAX update type=%q", u.Type)
 		}
@@ -222,13 +223,13 @@ func (s *service) deliver(ctx context.Context) {
 
 func (s *service) deliverOnce(ctx context.Context) error {
 	var seq int64
-	var id, media string
+	var media string
 	var attempts int
 	var raw, body []byte
-	err := s.store.QueryRowContext(ctx, `SELECT seq,id,source,body,COALESCE(content_type,''),attempts
+	err := s.store.QueryRowContext(ctx, `SELECT seq,source,body,COALESCE(content_type,''),attempts
  FROM events e WHERE state='pending' AND due<=? AND NOT EXISTS (
  SELECT 1 FROM events earlier WHERE earlier.chat=e.chat AND earlier.state='pending' AND earlier.seq<e.seq
- ) ORDER BY seq LIMIT 1`, time.Now().Unix()).Scan(&seq, &id, &raw, &body, &media, &attempts)
+ ) ORDER BY seq LIMIT 1`, time.Now().Unix()).Scan(&seq, &raw, &body, &media, &attempts)
 	if err != nil {
 		return err
 	}
@@ -252,15 +253,18 @@ func (s *service) deliverOnce(ctx context.Context) error {
 			return err
 		}
 	}
-	res := s.max.request(ctx, "POST", s.callback, media, bytes.NewReader(body), false, 64<<10)
+	res := s.max.request(ctx, "POST", s.callback, media, bytes.NewReader(body), false, 64<<10, "CALLBACK /v1/events/messenger")
 	if res.status == 204 {
 		_, err = s.store.ExecContext(ctx, "UPDATE events SET state='delivered',body=NULL,content_type=NULL WHERE seq=?", seq)
 	} else if res.status == 0 || res.status == 429 || res.status >= 500 {
-		delay := max(1<<min(attempts, 8), retryAfter(res.header.Get("Retry-After")))
-		logger.Error("callback retry event=%s HTTP=%d", id, res.status)
+		delay := callbackRetryDelay(attempts, res.header.Get("Retry-After"))
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		logger.Error("Callback delivery failed: %s; retry in %ds", httpOutcome(res.status, res.err), delay)
 		_, err = s.store.ExecContext(ctx, "UPDATE events SET attempts=attempts+1,due=? WHERE seq=?", time.Now().Unix()+int64(delay), seq)
 	} else {
-		logger.Error("callback rejected event=%s HTTP=%d", id, res.status)
+		logger.Error("Callback rejected: %s", httpOutcome(res.status, res.err))
 		_, err = s.store.ExecContext(ctx, "UPDATE events SET state='rejected' WHERE seq=?", seq)
 	}
 	return err
@@ -274,10 +278,16 @@ func (s *service) prepareEvent(ctx context.Context, ev event, attachments []maxA
 		if a.Type == "inline_keyboard" || a.Type == "location" || a.Type == "contact" || a.Type == "share" {
 			continue
 		}
-		f, ok := s.download(ctx, a, i)
-		if !ok || total+len(f.data) > maxBody-maxJSON {
+		f, failure := s.download(ctx, a, i)
+		if ctx.Err() != nil {
+			return nil, "", ctx.Err()
+		}
+		if failure == "" && total+len(f.data) > maxBody-maxJSON {
+			failure = "combined attachment size exceeds limit"
+		}
+		if failure != "" {
 			failed = true
-			logger.Error("attachment download failed event=%s attachment_index=%d", ev.EventID, i)
+			logger.Error("Attachment %d skipped: %s", i+1, failure)
 			continue
 		}
 		total += len(f.data)
@@ -332,10 +342,10 @@ func (s *service) prepareEvent(ctx context.Context, ev event, attachments []maxA
 	return out.Bytes(), writer.FormDataContentType(), nil
 }
 
-func (s *service) download(ctx context.Context, a maxAttachment, index int) (filePart, bool) {
+func (s *service) download(ctx context.Context, a maxAttachment, index int) (filePart, string) {
 	var payload struct{ URL, Token, Filename string }
 	if json.Unmarshal(a.Payload, &payload) != nil {
-		return filePart{}, false
+		return filePart{}, "download URL is missing or invalid"
 	}
 	if payload.URL == "" && a.Type == "video" && payload.Token != "" {
 		info := s.max.call(ctx, "GET", "/videos/"+url.PathEscape(payload.Token), nil, nil)
@@ -350,11 +360,12 @@ func (s *service) download(ctx context.Context, a maxAttachment, index int) (fil
 		}
 	}
 	if !validMediaURL(payload.URL) {
-		return filePart{}, false
+		return filePart{}, "download URL is missing or invalid"
 	}
+	var failure string
 	for attempt := 0; attempt < 3; attempt++ {
 		fetch, cancel := context.WithTimeout(ctx, 12*time.Second)
-		res := s.max.request(fetch, "GET", payload.URL, "", nil, false, maxFile)
+		res := s.max.request(fetch, "GET", payload.URL, "", nil, false, maxFile, "MAX media download")
 		cancel()
 		if res.ok() {
 			contentType, _, _ := mime.ParseMediaType(res.header.Get("Content-Type"))
@@ -374,11 +385,31 @@ func (s *service) download(ctx context.Context, a maxAttachment, index int) (fil
 				name = fmt.Sprintf("attachment-%d", index+1)
 			}
 			size := int64(len(res.body))
-			return filePart{Part: fmt.Sprintf("file_%d", index+1), Filename: name, ContentType: contentType, SizeBytes: &size, data: res.body}, true
+			return filePart{Part: fmt.Sprintf("file_%d", index+1), Filename: name, ContentType: contentType, SizeBytes: &size, data: res.body}, ""
 		}
+		failure = httpOutcome(res.status, res.err)
 		if errors.Is(res.err, errLimit) || attempt == 2 || !pause(ctx, time.Duration(1<<attempt)*time.Second) {
 			break
 		}
 	}
-	return filePart{}, false
+	return filePart{}, failure
+}
+
+func eventLabel(kind string) string {
+	switch kind {
+	case "message_received":
+		return "message"
+	case "button_pressed":
+		return "button press"
+	case "message_edited":
+		return "message edit"
+	case "message_deleted":
+		return "message deletion"
+	default:
+		return "event"
+	}
+}
+
+func callbackRetryDelay(attempts int, retryHeader string) int {
+	return max(min(1<<min(attempts, 6), 60), retryAfter(retryHeader))
 }
