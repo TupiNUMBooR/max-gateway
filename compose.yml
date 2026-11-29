@@ -1,0 +1,18 @@
+services:
+  max-gateway:
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}
+    image: max-gateway:${VERSION:-dev}
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      GATEWAY_ID: max-main
+    volumes:
+      - ./data:/data
+    ports:
+      - "127.0.0.1:8081:8080"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
