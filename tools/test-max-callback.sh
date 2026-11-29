@@ -156,9 +156,6 @@ send_json() {
 if [[ "$chat_id" =~ ^-?[0-9]+$ ]]; then
   run_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
 
-  request POST "/v1/chats/$chat_id/typing" || true
-  request POST "/v1/chats/$chat_id/seen" || true
-
   text_message=$(printf '{"chat_id":"%s","text":"MAX Gateway smoke test"}' "$chat_id")
   response=$(send_json text "$text_message") || response=
   printf '%s\n' "$response"
@@ -197,6 +194,9 @@ except (ValueError, KeyError, IndexError, TypeError):
     request POST "/v1/interactions/$interaction_id/answer" \
       -H 'Content-Type: application/json' --data-binary '{"text":"Тест уведомления"}' || true
   fi
+
+  request POST "/v1/chats/$chat_id/seen" || true
+  request POST "/v1/chats/$chat_id/typing" || true
 else
   echo 'Нужен числовой chat_id для отправки. Приёмник продолжает работу.' >&2
 fi
