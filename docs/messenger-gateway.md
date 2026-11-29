@@ -1,3 +1,5 @@
+<!-- messenger-gateway.md -->
+
 # Messenger Gateway API v1
 
 Общий HTTP API для работы с MAX, Telegram, VK и другими мессенджерами.
