@@ -11,7 +11,16 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-type storage struct{ *sql.DB }
+const (
+	defaultCallbackRetention = 168 * time.Hour
+	defaultSendRetention     = 24 * time.Hour
+)
+
+type storage struct {
+	*sql.DB
+	callbackRetention time.Duration
+	sendRetention     time.Duration
+}
 
 func openStore(path string) (*storage, error) {
 	db, err := sql.Open("sqlite", path)
@@ -34,7 +43,7 @@ PRAGMA busy_timeout=5000;`)
 		db.Close()
 		return nil, err
 	}
-	return &storage{db}, nil
+	return &storage{DB: db, callbackRetention: defaultCallbackRetention, sendRetention: defaultSendRetention}, nil
 }
 
 func (s *storage) marker(ctx context.Context) (string, error) {
@@ -90,7 +99,7 @@ func (s *storage) reserve(ctx context.Context, key, digest string) (bool, string
 		return false, "", 0, nil, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, "DELETE FROM sends_to_max WHERE key=? AND status<>0 AND finished<=?", key, time.Now().Add(-24*time.Hour).Unix()); err != nil {
+	if _, err = tx.ExecContext(ctx, "DELETE FROM sends_to_max WHERE key=? AND status<>0 AND finished<=?", key, time.Now().Add(-s.sendRetention).Unix()); err != nil {
 		return false, "", 0, nil, err
 	}
 	res, err := tx.ExecContext(ctx, "INSERT OR IGNORE INTO sends_to_max(key,digest) VALUES(?,?)", key, digest)
@@ -155,9 +164,9 @@ CREATE TABLE IF NOT EXISTS sends_to_max (
 
 func (s *storage) prune(ctx context.Context) error {
 	now := time.Now()
-	if _, err := s.ExecContext(ctx, "DELETE FROM callbacks_to_app WHERE state<>'pending' AND finished<=?", now.Add(-7*24*time.Hour).Unix()); err != nil {
+	if _, err := s.ExecContext(ctx, "DELETE FROM callbacks_to_app WHERE state<>'pending' AND finished<=?", now.Add(-s.callbackRetention).Unix()); err != nil {
 		return err
 	}
-	_, err := s.ExecContext(ctx, "DELETE FROM sends_to_max WHERE status<>0 AND finished<=?", now.Add(-24*time.Hour).Unix())
+	_, err := s.ExecContext(ctx, "DELETE FROM sends_to_max WHERE status<>0 AND finished<=?", now.Add(-s.sendRetention).Unix())
 	return err
 }

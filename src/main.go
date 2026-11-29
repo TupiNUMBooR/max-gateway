@@ -19,7 +19,27 @@ import (
 
 var version = "dev"
 
+func retentionSetting(name string, fallback, minimum time.Duration) (time.Duration, error) {
+	value := os.Getenv(name)
+	if value == "" {
+		return fallback, nil
+	}
+	duration, err := time.ParseDuration(value)
+	if err != nil || duration < minimum {
+		return 0, fmt.Errorf("%s must be a duration of at least %s", name, minimum)
+	}
+	return duration, nil
+}
+
 func run() error {
+	callbackRetention, err := retentionSetting("CALLBACK_RETENTION", defaultCallbackRetention, time.Second)
+	if err != nil {
+		return err
+	}
+	sendRetention, err := retentionSetting("SEND_RETENTION", defaultSendRetention, defaultSendRetention)
+	if err != nil {
+		return err
+	}
 	token := os.Getenv("MAX_BOT_TOKEN")
 	id := os.Getenv("GATEWAY_ID")
 	callback := os.Getenv("MESSENGER_CALLBACK_URL")
@@ -41,6 +61,8 @@ func run() error {
 		return err
 	}
 	defer store.Close()
+	store.callbackRetention = callbackRetention
+	store.sendRetention = sendRetention
 	client := &http.Client{Timeout: 55 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	s := &service{store: store, max: maxClient{base: strings.TrimRight(base, "/"), token: token, http: client}, gatewayID: id, callback: callback, wake: make(chan struct{}, 1)}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

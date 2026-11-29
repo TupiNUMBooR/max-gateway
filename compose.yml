@@ -12,6 +12,8 @@ services:
     environment:
       GATEWAY_ID: max-main
       MESSENGER_CALLBACK_URL: http://host.docker.internal:8082/v1/events/messenger
+      CALLBACK_RETENTION: "24h"
+      SEND_RETENTION: "24h"
       DEBUG_LOGS: "true"
     volumes:
       - ./data:/data
