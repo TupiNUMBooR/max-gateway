@@ -11,7 +11,7 @@ services:
     environment:
       GATEWAY_ID: max-main
       MESSENGER_CALLBACK_URL: "${MESSENGER_CALLBACK_URL:-http://host.docker.internal:8082/v1/events/messenger}"
-      DEBUG_LOGS: true
+      DEBUG_LOGS: "true"
     volumes:
       - ./data:/data
     ports:
