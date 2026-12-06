@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+# test-max-callback.py
+
 """Listen for MAX callbacks using the Compose configuration in the project root."""
 
 import argparse
