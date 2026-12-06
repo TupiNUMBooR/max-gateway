@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# coverage.sh
-# Run from the max-gateway repository root.
+# go-coverage.sh
 set -euo pipefail
 
 mkdir -p ./user
