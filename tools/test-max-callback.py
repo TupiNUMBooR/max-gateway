@@ -22,7 +22,7 @@ from uuid import uuid4
 
 
 CALLBACK_PATH = "/v1/events/messenger"
-DEFAULT_GATEWAY = "http://127.0.0.1:17011"
+DEFAULT_GATEWAY = "http://127.0.0.1:17021"
 
 
 class CallbackHandler(BaseHTTPRequestHandler):

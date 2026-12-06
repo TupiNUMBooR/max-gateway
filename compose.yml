@@ -11,13 +11,13 @@ services:
       - .env
     environment:
       GATEWAY_ID: max-main
-      MESSENGER_CALLBACK_URL: http://host.docker.internal:17012/v1/events/messenger
+      MESSENGER_CALLBACK_URL: http://host.docker.internal:17022/v1/events/messenger
       CALLBACK_RETENTION: "24h"
       SEND_RETENTION: "24h"
       DEBUG_LOGS: "true"
     volumes:
       - ./data:/data
     ports:
-      - "127.0.0.1:17011:8080"
+      - "127.0.0.1:17021:8080"
     extra_hosts:
       - "host.docker.internal:host-gateway"
