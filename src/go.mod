@@ -2,7 +2,10 @@ module max-gateway
 
 go 1.27.0
 
-require modernc.org/sqlite v1.34.5
+require (
+	github.com/tupinumboor/go-logger v1.0.0
+	modernc.org/sqlite v1.34.5
+)
 
 require (
 	github.com/dustin/go-humanize v1.0.1 // indirect

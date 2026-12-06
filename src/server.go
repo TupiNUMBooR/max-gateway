@@ -20,7 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"max-gateway/logger"
+	"github.com/tupinumboor/go-logger"
 )
 
 const (

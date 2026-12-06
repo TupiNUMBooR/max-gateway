@@ -14,7 +14,7 @@ import (
 	"syscall"
 	"time"
 
-	"max-gateway/logger"
+	"github.com/tupinumboor/go-logger"
 )
 
 var version = "dev"

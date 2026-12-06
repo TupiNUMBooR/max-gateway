@@ -11,7 +11,7 @@ import (
 	"syscall"
 	"time"
 
-	"max-gateway/logger"
+	"github.com/tupinumboor/go-logger"
 )
 
 func httpOutcome(status int, err error) string {

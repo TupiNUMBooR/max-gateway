@@ -18,7 +18,7 @@ import (
 	"sync"
 	"time"
 
-	"max-gateway/logger"
+	"github.com/tupinumboor/go-logger"
 )
 
 type maxMessage struct {

@@ -5,7 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"max-gateway/logger"
+	"github.com/tupinumboor/go-logger"
 	"time"
 
 	_ "modernc.org/sqlite"
