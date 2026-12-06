@@ -6,26 +6,55 @@
 # Optional .env settings: TEST_CHAT_ID, TEST_GATEWAY_URL, TEST_INTERACTION_ID.
 set -euo pipefail
 
-if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
-  cat -- "${BASH_SOURCE[0]}"
-  exit
-fi
+main() {
+  if [[ "${1:-}" == --help || "${1:-}" == -h ]]; then
+    cat -- "${BASH_SOURCE[0]}"
+    return
+  fi
 
-[[ $# -eq 0 || ( $# -eq 1 && "$1" == --send ) ]] || { echo "Unexpected arguments" >&2; exit 2; }
-source ./.env
+  [[ $# -eq 0 || ( $# -eq 1 && "$1" == --send ) ]] || { echo "Unexpected arguments" >&2; exit 2; }
+  source ./.env
 
-callback_url=$(docker compose -f compose.yml config --format json | python3 -c '
+  callback_url=$(docker compose -f compose.yml config --format json | python3 -c '
 import json
 import sys
 
 print(json.load(sys.stdin)["services"]["max-gateway"]["environment"]["MESSENGER_CALLBACK_URL"])
 ')
-if [[ ! "$callback_url" =~ ^http://(host\.docker\.internal|localhost|127\.0\.0\.1)(:([0-9]{1,5}))?/v1/events/messenger$ ]]; then
-  echo 'Expected a local HTTP MESSENGER_CALLBACK_URL ending in /v1/events/messenger' >&2
-  exit 2
-fi
-port=${BASH_REMATCH[3]:-80}
-(( 10#$port >= 1 && 10#$port <= 65535 )) || { echo "Invalid callback port: $port" >&2; exit 2; }
+  if [[ ! "$callback_url" =~ ^http://(host\.docker\.internal|localhost|127\.0\.0\.1)(:([0-9]{1,5}))?/v1/events/messenger$ ]]; then
+    echo 'Expected a local HTTP MESSENGER_CALLBACK_URL ending in /v1/events/messenger' >&2
+    exit 2
+  fi
+  port=${BASH_REMATCH[3]:-80}
+  (( 10#$port >= 1 && 10#$port <= 65535 )) || { echo "Invalid callback port: $port" >&2; exit 2; }
+
+  if [[ $# -eq 0 ]]; then
+    listen
+  fi
+
+  workdir=$(mktemp -d)
+  ready_file="$workdir/ready"
+  server_pid=
+  trap cleanup EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+
+  listen &
+  server_pid=$!
+  for ((attempt = 0; attempt < 100; attempt++)); do
+    [[ -f "$ready_file" ]] && break
+    kill -0 "$server_pid" 2>/dev/null || break
+    sleep 0.05
+  done
+  [[ -f "$ready_file" ]] || { echo 'Callback listener failed to start' >&2; exit 1; }
+
+  gateway="${TEST_GATEWAY_URL:-http://127.0.0.1:17011}"
+  send_tests
+  echo 'Приёмник продолжает работу. Для остановки нажми Ctrl+C.'
+  wait "$server_pid"
+}
+
+# region functions
 
 listen() {
   exec python3 -u - "$port" "${ready_file:-}" <<'PY'
@@ -51,7 +80,7 @@ class Handler(BaseHTTPRequestHandler):
             if len(body) != length:
                 raise ValueError("Incomplete request body")
 
-            files = {}
+            parts = {}
             media_type = self.headers.get_content_type()
             if media_type == "application/json":
                 event = json.loads(body)
@@ -63,7 +92,6 @@ class Handler(BaseHTTPRequestHandler):
                 if not mime.is_multipart() or mime.defects:
                     raise ValueError("Invalid multipart body")
 
-                parts = {}
                 for part in mime.iter_parts():
                     name = part.get_param("name", header="Content-Disposition")
                     if not name or name in parts:
@@ -71,7 +99,6 @@ class Handler(BaseHTTPRequestHandler):
                     parts[name] = part.get_payload(decode=True)
 
                 event = json.loads(parts.pop("event"))
-                files = {name: len(data) for name, data in parts.items()}
             else:
                 self.send_error(415)
                 return
@@ -84,8 +111,8 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         print(json.dumps(event, ensure_ascii=False, indent=2))
-        for name, size in files.items():
-            print(f"Attachment {name!r}: {size} bytes")
+        for name, data in parts.items():
+            print(f"Attachment {name!r}: {len(data)} bytes")
         self.send_response(204)
         self.end_headers()
 
@@ -102,13 +129,6 @@ with HTTPServer(("0.0.0.0", port), Handler) as server:
 PY
 }
 
-if [[ $# -eq 0 ]]; then
-  listen
-fi
-
-workdir=$(mktemp -d)
-ready_file="$workdir/ready"
-server_pid=
 cleanup() {
   if [[ -n "$server_pid" ]]; then
     kill "$server_pid" 2>/dev/null || true
@@ -116,25 +136,6 @@ cleanup() {
   fi
   rm -rf -- "$workdir"
 }
-trap cleanup EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-
-listen &
-server_pid=$!
-for ((attempt = 0; attempt < 100; attempt++)); do
-  [[ -f "$ready_file" ]] && break
-  kill -0 "$server_pid" 2>/dev/null || break
-  sleep 0.05
-done
-[[ -f "$ready_file" ]] || { echo 'Callback listener failed to start' >&2; exit 1; }
-
-gateway="${TEST_GATEWAY_URL:-http://127.0.0.1:17011}"
-chat_id="${TEST_CHAT_ID:-}"
-if [[ -z "$chat_id" ]]; then
-  printf 'Напиши боту в MAX и введи chat_id из колбэка: ' >&2
-  read -r chat_id || chat_id=
-fi
 
 request() {
   local method="$1" path="$2"
@@ -149,19 +150,32 @@ request() {
 send_json() {
   request POST /v1/messages \
     -H 'Content-Type: application/json' \
-    -H "Idempotency-Key: $run_id-$1" \
+    -H "Idempotency-Key: $1" \
     --data-binary "$2"
 }
 
-if [[ "$chat_id" =~ ^-?[0-9]+$ ]]; then
+send_tests() {
+  local chat_id="${TEST_CHAT_ID:-}"
+  if [[ -z "$chat_id" ]]; then
+    printf 'Напиши боту в MAX и введи chat_id из колбэка: ' >&2
+    read -r chat_id || chat_id=
+  fi
+  if [[ ! "$chat_id" =~ ^-?[0-9]+$ ]]; then
+    echo 'Нужен числовой chat_id для отправки. Приёмник продолжает работу.' >&2
+    return
+  fi
+
+  local run_id text_message response buttons fixture message
+  local reply_data message_id reply path interaction_id
+  local chat_path="/v1/chats/$chat_id"
   run_id=$(python3 -c 'import uuid; print(uuid.uuid4())')
 
   text_message=$(printf '{"chat_id":"%s","text":"MAX Gateway smoke test"}' "$chat_id")
-  response=$(send_json text "$text_message") || response=
+  response=$(send_json "$run_id-text" "$text_message") || response=
   printf '%s\n' "$response"
 
   buttons=$(printf '{"chat_id":"%s","text":"Нажми тестовую кнопку","buttons":[[{"type":"action","text":"Тест callback","payload":"test:%s"},{"type":"link","text":"Ссылка","url":"https://example.org"}]]}' "$chat_id" "$run_id")
-  send_json buttons "$buttons" || true
+  send_json "$run_id-buttons" "$buttons" || true
 
   fixture="$workdir/hello.txt"
   printf 'Hello from MAX Gateway smoke test!\n' >"$fixture"
@@ -170,18 +184,22 @@ if [[ "$chat_id" =~ ^-?[0-9]+$ ]]; then
     --form "message=$message;type=application/json" \
     --form "file_1=@$fixture;filename=hello.txt;type=text/plain" || true
 
-  message_id=$(python3 -c '
+  reply_data=$(python3 -c '
 import json, sys
 from urllib.parse import quote
 try:
-    print(quote(json.load(sys.stdin)["message_ids"][0], safe=""))
+    message_id = json.load(sys.stdin)["message_ids"][0]
+    path_id = quote(message_id, safe="")
 except (ValueError, KeyError, IndexError, TypeError):
-    pass
-' <<< "$response")
+    sys.exit(0)
+
+reply = {"chat_id": sys.argv[1], "reply_to": message_id, "text": "Тест ответа на сообщение"}
+print(path_id, json.dumps(reply), sep="\t")
+' "$chat_id" <<< "$response")
+  IFS=$'\t' read -r message_id reply <<< "$reply_data"
   if [[ -n "$message_id" ]]; then
-    reply=$(python3 -c 'import json, sys; print(json.dumps({"chat_id": sys.argv[1], "reply_to": json.loads(sys.argv[2])["message_ids"][0], "text": "Тест ответа на сообщение"}))' "$chat_id" "$response")
-    send_json reply "$reply" || true
-    path="/v1/chats/$chat_id/messages/$message_id"
+    send_json "$run_id-reply" "$reply" || true
+    path="$chat_path/messages/$message_id"
     request PATCH "$path" -H 'Content-Type: application/json' \
       --data-binary '{"text":"MAX Gateway smoke test — edited"}' || true
     request DELETE "$path" || true
@@ -195,11 +213,10 @@ except (ValueError, KeyError, IndexError, TypeError):
       -H 'Content-Type: application/json' --data-binary '{"text":"Тест уведомления"}' || true
   fi
 
-  request POST "/v1/chats/$chat_id/seen" || true
-  request POST "/v1/chats/$chat_id/typing" || true
-else
-  echo 'Нужен числовой chat_id для отправки. Приёмник продолжает работу.' >&2
-fi
+  request POST "$chat_path/seen" || true
+  request POST "$chat_path/typing" || true
+}
 
-echo 'Приёмник продолжает работу. Для остановки нажми Ctrl+C.'
-wait "$server_pid"
+# endregion
+
+main "$@"
