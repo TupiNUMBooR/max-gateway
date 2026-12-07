@@ -4,10 +4,16 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
+	"net/http"
 	"net/url"
+	"os"
+	"os/exec"
+	"strings"
 	"syscall"
 	"testing"
+	"time"
 )
 
 func TestHTTPOutcome(t *testing.T) {
@@ -45,5 +51,39 @@ func TestCallbackRetryDelay(t *testing.T) {
 	}
 	if got := callbackRetryDelay(8, "120"); got != 120 {
 		t.Errorf("Retry-After: got %d, want 120", got)
+	}
+}
+
+func TestRequestDebugDetails(t *testing.T) {
+	if os.Getenv("MAX_LOG_TEST") == "true" {
+		client := &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+			body := `{"updates":[{},{}]}`
+			status := http.StatusOK
+			if r.URL.Path == "/messages" {
+				body = `{"code":"attachment.not.ready"}`
+				status = http.StatusBadRequest
+			}
+			return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		})}
+		m := maxClient{base: "https://max.test", http: client}
+		m.call(context.Background(), "GET", "/updates", nil, nil)
+		m.call(context.Background(), "POST", "/messages", nil, nil, 3*time.Second)
+		m.request(context.Background(), "GET", "https://media.test/file", "", nil, false, 100, "MAX | media download")
+		return
+	}
+	cmd := exec.Command(os.Args[0], "-test.run=^TestRequestDebugDetails$")
+	cmd.Env = append(os.Environ(), "MAX_LOG_TEST=true", "DEBUG_LOGS=true")
+	output, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("child test: %v\n%s", err, output)
+	}
+	logs := string(output)
+	for _, want := range []string{"MAX | /updates | 2 updates", "MAX | /messages | attachment.not.ready, retry in 3s", "MAX | media download | 19 bytes", "(total "} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("missing %q in %s", want, logs)
+		}
+	}
+	if strings.Contains(logs, "-> HTTP ") {
+		t.Errorf("request details repeat HTTP status: %s", logs)
 	}
 }

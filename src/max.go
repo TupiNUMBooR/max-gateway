@@ -54,23 +54,28 @@ func (m maxClient) request(ctx context.Context, method, endpoint, media string, 
 		}
 		details := ""
 		if label == "MAX | media download" {
-			details = fmt.Sprintf(", %d bytes", len(result.body))
+			details = fmt.Sprintf("%d bytes", len(result.body))
 		}
 		if label == "MAX | /updates" && result.ok() {
 			var batch struct{ Updates []json.RawMessage }
 			if json.Unmarshal(result.body, &batch) == nil {
-				details = fmt.Sprintf(", %d updates", len(batch.Updates))
+				details = fmt.Sprintf("%d updates", len(batch.Updates))
 			}
 		}
 		if result.status == 400 && result.code() == "attachment.not.ready" {
-			details = ", attachment.not.ready"
+			details = "attachment.not.ready"
 			if len(retryDelay) > 0 && retryDelay[0] > 0 && ctx.Err() == nil {
 				details += fmt.Sprintf(", retry in %s", retryDelay[0])
 			}
 		}
-		if details != "" || result.err != nil {
-			target, path, _ := strings.Cut(label, " | ")
-			logger.Debug("GATEWAY -> %s | %s %s -> %s (%s%s)", target, method, path, httpOutcome(result.status, result.err), time.Since(start).Round(time.Millisecond), details)
+		if result.err != nil {
+			if details != "" {
+				details += ", "
+			}
+			details += httpOutcome(0, result.err)
+		}
+		if details != "" {
+			logger.Debug("GATEWAY -> %s | %s (total %s)", label, details, time.Since(start).Round(time.Millisecond))
 		}
 	}()
 	client := m.http
