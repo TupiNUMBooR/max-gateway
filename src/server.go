@@ -24,16 +24,18 @@ import (
 )
 
 const (
-	maxBody      = 64 << 20
-	maxFile      = 20 << 20
-	maxJSON      = 1 << 20
-	maxTextRunes = 4000
+	maxBody                  = 64 << 20
+	maxUploadFile            = 20 << 20
+	defaultDownloadFileLimit = 20 << 20
+	maxJSON                  = 1 << 20
+	maxTextRunes             = 4000
 )
 
 type service struct {
 	store               *storage
 	max                 maxClient
 	gatewayID, callback string
+	downloadFileLimit   int64
 	wake                chan struct{}
 	payloadOnce         sync.Once
 	payloadSlots        chan struct{}
@@ -160,7 +162,7 @@ func parseSend(w http.ResponseWriter, r *http.Request) (sendRequest, apiResult) 
 			if _, exists := parts[name]; name == "" || exists {
 				return req, invalid()
 			}
-			limit := int64(maxFile)
+			limit := int64(maxUploadFile)
 			if name == "message" {
 				limit = maxJSON
 			}

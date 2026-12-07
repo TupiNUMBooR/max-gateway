@@ -11,6 +11,7 @@ services:
       - .env
     environment:
       GATEWAY_ID: max-main
+      MAX_DOWNLOAD_FILE_MIB: ${MAX_DOWNLOAD_FILE_MIB:-20}
       MESSENGER_CALLBACK_URL: http://host.docker.internal:17022/v1/events/messenger
       CALLBACK_RETENTION: "24h"
       SEND_RETENTION: "24h"

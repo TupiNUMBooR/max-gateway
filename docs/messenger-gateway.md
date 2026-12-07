@@ -91,7 +91,7 @@ curl http://max-gateway:8080/v1/messages \
 
 | `type` | Обязательные поля сверх общих | Опциональные поля |
 | --- | --- | --- |
-| `message_received` | `message_id` | `user_id`, `text`, `attachments`, `reply_to` |
+| `message_received` | `message_id` | `user_id`, `text`, `attachments`, `attachment_errors`, `reply_to` |
 | `message_edited` | `message_id` | `user_id`, `text`, `attachments`, `reply_to` |
 | `message_deleted` | `message_id` | — |
 | `button_pressed` | `interaction_id`, `user_id`, `payload` | `message_id` |
@@ -110,6 +110,8 @@ curl http://max-gateway:8080/v1/messages \
   "payload": "buy:5000"
 }
 ```
+
+Если шлюз отбросил вложение, `attachment_errors` содержит код `too_large` или `download_failed` для каждого отброшенного файла. Такой колбэк приходит и без текста или успешно скачанных файлов.
 
 ### Очередь и подтверждение
 

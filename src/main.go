@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -31,7 +32,24 @@ func retentionSetting(name string, fallback, minimum time.Duration) (time.Durati
 	return duration, nil
 }
 
+func downloadLimitSetting() (int64, error) {
+	value := os.Getenv("MAX_DOWNLOAD_FILE_MIB")
+	if value == "" {
+		return defaultDownloadFileLimit, nil
+	}
+	mib, err := strconv.ParseInt(value, 10, 64)
+	const maxMiB = (maxBody - maxJSON) >> 20
+	if err != nil || mib < 1 || mib > maxMiB {
+		return 0, fmt.Errorf("MAX_DOWNLOAD_FILE_MIB must be an integer between 1 and %d", maxMiB)
+	}
+	return mib << 20, nil
+}
+
 func run() error {
+	downloadLimit, err := downloadLimitSetting()
+	if err != nil {
+		return err
+	}
 	callbackRetention, err := retentionSetting("CALLBACK_RETENTION", defaultCallbackRetention, time.Second)
 	if err != nil {
 		return err
@@ -64,7 +82,10 @@ func run() error {
 	store.callbackRetention = callbackRetention
 	store.sendRetention = sendRetention
 	client := &http.Client{Timeout: 55 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	s := &service{store: store, max: maxClient{base: strings.TrimRight(base, "/"), token: token, http: client}, gatewayID: id, callback: callback, wake: make(chan struct{}, 1)}
+	s := &service{
+		store: store, max: maxClient{base: strings.TrimRight(base, "/"), token: token, http: client},
+		gatewayID: id, callback: callback, downloadFileLimit: downloadLimit, wake: make(chan struct{}, 1),
+	}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	logger.Info("Starting max-gateway (version=%s)", version)

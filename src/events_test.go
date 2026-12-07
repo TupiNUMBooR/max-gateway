@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -187,8 +188,8 @@ func TestIncomingVideoLookup(t *testing.T) {
 	})
 	a := attachment("video", map[string]string{"token": "video/id", "filename": "some\\dir\\clip.mp4"})
 	f, failure := s.download(context.Background(), a, 1)
-	if failure != "" || f.Part != "file_2" || f.Filename != "clip.mp4" || f.ContentType != "application/octet-stream" || f.SizeBytes == nil || *f.SizeBytes != 5 || string(f.data) != "video" {
-		t.Fatalf("download: %+v, %q", f, failure)
+	if failure != nil || f.Part != "file_2" || f.Filename != "clip.mp4" || f.ContentType != "application/octet-stream" || f.SizeBytes == nil || *f.SizeBytes != 5 || string(f.data) != "video" {
+		t.Fatalf("download: %+v, %v", f, failure)
 	}
 }
 
@@ -204,6 +205,21 @@ func TestEditEventWithUnavailableMedia(t *testing.T) {
 	cancel()
 	if _, _, err := s.prepareEvent(ctx, ev, []maxAttachment{a}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled callback preparation: %v", err)
+	}
+}
+
+func TestOversizedAttachmentStillDeliversMessageEvent(t *testing.T) {
+	const configuredLimit = 1 << 20
+	s := service{downloadFileLimit: configuredLimit, max: maxClient{http: &http.Client{Transport: testTransport(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(bytes.NewReader(make([]byte, configuredLimit+1)))}, nil
+	})}}}
+	ev := event{Type: "message_received", EventID: "large"}
+	a := attachment("image", map[string]string{"url": "https://media.test/large"})
+	raw, media, err := s.prepareEvent(t.Context(), ev, []maxAttachment{a})
+	var delivered event
+	if err != nil || media != "application/json" || json.Unmarshal(raw, &delivered) != nil ||
+		delivered.Attachments != nil || !reflect.DeepEqual(delivered.AttachmentErrors, []string{"too_large"}) {
+		t.Fatalf("oversized file callback: %q %s: %v", media, raw, err)
 	}
 }
 
@@ -272,8 +288,8 @@ func TestMediaDownloadUsesItsOwnTimeout(t *testing.T) {
 	client.Timeout = time.Millisecond
 	s := service{max: maxClient{http: client}}
 	data, failure := s.download(context.Background(), attachment("image", map[string]string{"url": upstream.URL}), 0)
-	if failure != "" || string(data.data) != "image data" {
-		t.Fatalf("download: %q (%s)", data.data, failure)
+	if failure != nil || string(data.data) != "image data" {
+		t.Fatalf("download: %q (%v)", data.data, failure)
 	}
 	if client.Timeout != time.Millisecond {
 		t.Fatal("shared client timeout was changed")

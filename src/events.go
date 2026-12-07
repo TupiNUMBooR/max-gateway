@@ -58,18 +58,19 @@ type maxUpdate struct {
 }
 
 type event struct {
-	Type          string      `json:"type"`
-	GatewayID     string      `json:"gateway_id"`
-	EventID       string      `json:"event_id"`
-	ChatID        string      `json:"chat_id"`
-	ChatType      string      `json:"chat_type,omitempty"`
-	UserID        string      `json:"user_id,omitempty"`
-	MessageID     string      `json:"message_id,omitempty"`
-	Text          *string     `json:"text,omitempty"`
-	ReplyTo       string      `json:"reply_to,omitempty"`
-	InteractionID string      `json:"interaction_id,omitempty"`
-	Payload       *string     `json:"payload,omitempty"`
-	Attachments   *[]filePart `json:"attachments,omitempty"`
+	Type             string      `json:"type"`
+	GatewayID        string      `json:"gateway_id"`
+	EventID          string      `json:"event_id"`
+	ChatID           string      `json:"chat_id"`
+	ChatType         string      `json:"chat_type,omitempty"`
+	UserID           string      `json:"user_id,omitempty"`
+	MessageID        string      `json:"message_id,omitempty"`
+	Text             *string     `json:"text,omitempty"`
+	ReplyTo          string      `json:"reply_to,omitempty"`
+	InteractionID    string      `json:"interaction_id,omitempty"`
+	Payload          *string     `json:"payload,omitempty"`
+	Attachments      *[]filePart `json:"attachments,omitempty"`
+	AttachmentErrors []string    `json:"attachment_errors,omitempty"`
 }
 
 type queuedUpdate struct {
@@ -338,12 +339,15 @@ func (s *service) prepareEvent(ctx context.Context, ev event, attachments []maxA
 		if ctx.Err() != nil {
 			return nil, "", ctx.Err()
 		}
-		if failure == "" && total+len(f.data) > maxBody-maxJSON {
-			failure = "combined attachment size exceeds limit"
+		if failure == nil && total+len(f.data) > maxBody-maxJSON {
+			failure = &attachmentFailure{"too_large", "combined attachment size exceeds limit"}
 		}
-		if failure != "" {
+		if failure != nil {
 			failed = true
-			logger.Error("Attachment %d skipped: %s", i+1, failure)
+			if ev.Type == "message_received" {
+				ev.AttachmentErrors = append(ev.AttachmentErrors, failure.code)
+			}
+			logger.Error("Attachment %d skipped: %s", i+1, failure.detail)
 			continue
 		}
 		total += len(f.data)
@@ -355,7 +359,8 @@ func (s *service) prepareEvent(ctx context.Context, ev event, attachments []maxA
 	if ev.Type == "message_edited" && failed {
 		files = nil
 	}
-	if ev.Type == "message_received" && len(files) == 0 && (ev.Text == nil || *ev.Text == "") {
+	if ev.Type == "message_received" && len(files) == 0 && len(ev.AttachmentErrors) == 0 &&
+		(ev.Text == nil || *ev.Text == "") {
 		return nil, "", nil
 	}
 	if len(files) > 0 || (ev.Type == "message_edited" && !failed) {
@@ -398,12 +403,17 @@ func (s *service) prepareEvent(ctx context.Context, ev event, attachments []maxA
 	return out.Bytes(), writer.FormDataContentType(), nil
 }
 
-func (s *service) download(ctx context.Context, a maxAttachment, index int) (filePart, string) {
+type attachmentFailure struct {
+	code   string
+	detail string
+}
+
+func (s *service) download(ctx context.Context, a maxAttachment, index int) (filePart, *attachmentFailure) {
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	var payload struct{ URL, Token, Filename string }
 	if json.Unmarshal(a.Payload, &payload) != nil {
-		return filePart{}, "download URL is missing or invalid"
+		return filePart{}, &attachmentFailure{"download_failed", "download URL is missing or invalid"}
 	}
 	if payload.URL == "" && a.Type == "video" && payload.Token != "" {
 		info := s.max.call(ctx, "GET", "/videos/"+url.PathEscape(payload.Token), nil, nil)
@@ -418,11 +428,15 @@ func (s *service) download(ctx context.Context, a maxAttachment, index int) (fil
 		}
 	}
 	if !validMediaURL(payload.URL) {
-		return filePart{}, "download URL is missing or invalid"
+		return filePart{}, &attachmentFailure{"download_failed", "download URL is missing or invalid"}
+	}
+	limit := s.downloadFileLimit
+	if limit == 0 {
+		limit = defaultDownloadFileLimit
 	}
 	var failure string
 	for attempt := 0; attempt < 3; attempt++ {
-		res := s.max.request(ctx, "GET", payload.URL, "", nil, false, maxFile, "MAX | media download")
+		res := s.max.request(ctx, "GET", payload.URL, "", nil, false, limit, "MAX | media download")
 		if res.ok() {
 			contentType, _, _ := mime.ParseMediaType(res.header.Get("Content-Type"))
 			if contentType == "" {
@@ -441,14 +455,17 @@ func (s *service) download(ctx context.Context, a maxAttachment, index int) (fil
 				name = fmt.Sprintf("attachment-%d", index+1)
 			}
 			size := int64(len(res.body))
-			return filePart{Part: fmt.Sprintf("file_%d", index+1), Filename: name, ContentType: contentType, SizeBytes: &size, data: res.body}, ""
+			return filePart{Part: fmt.Sprintf("file_%d", index+1), Filename: name, ContentType: contentType, SizeBytes: &size, data: res.body}, nil
 		}
 		failure = fmt.Sprintf("%s, %d bytes downloaded", httpOutcome(res.status, res.err), len(res.body))
-		if errors.Is(res.err, errLimit) || attempt == 2 || !pause(ctx, time.Duration(1<<attempt)*time.Second) {
+		if errors.Is(res.err, errLimit) {
+			return filePart{}, &attachmentFailure{"too_large", failure}
+		}
+		if attempt == 2 || !pause(ctx, time.Duration(1<<attempt)*time.Second) {
 			break
 		}
 	}
-	return filePart{}, failure
+	return filePart{}, &attachmentFailure{"download_failed", failure}
 }
 
 func eventLabel(kind string) string {

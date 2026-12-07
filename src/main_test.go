@@ -29,8 +29,29 @@ func TestRetentionSetting(t *testing.T) {
 	}
 }
 
+func TestDownloadLimitSetting(t *testing.T) {
+	for _, tc := range []struct {
+		value string
+		want  int64
+	}{
+		{"", 20 << 20},
+		{"1", 1 << 20},
+		{"63", 63 << 20},
+		{"0", 0},
+		{"64", 0},
+		{"20MB", 0},
+	} {
+		t.Setenv("MAX_DOWNLOAD_FILE_MIB", tc.value)
+		got, err := downloadLimitSetting()
+		if got != tc.want || (err != nil) != (tc.want == 0) {
+			t.Errorf("setting %q: got %d, %v, want %d", tc.value, got, err, tc.want)
+		}
+	}
+}
+
 func TestRunRejectsInvalidConfig(t *testing.T) {
 	for _, tc := range []struct{ name, key, value, errorText string }{
+		{"download limit", "MAX_DOWNLOAD_FILE_MIB", "0", "MAX_DOWNLOAD_FILE_MIB"},
 		{"callback retention", "CALLBACK_RETENTION", "0s", "CALLBACK_RETENTION"},
 		{"send retention", "SEND_RETENTION", "23h", "SEND_RETENTION"},
 		{"missing token", "MAX_BOT_TOKEN", "", "MAX_BOT_TOKEN, GATEWAY_ID and MESSENGER_CALLBACK_URL are required"},
@@ -38,6 +59,7 @@ func TestRunRejectsInvalidConfig(t *testing.T) {
 		{"invalid MAX URL", "MAX_API_URL", "https://user:pass@max.test", "must be HTTP(S) URLs"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("MAX_DOWNLOAD_FILE_MIB", "")
 			t.Setenv("CALLBACK_RETENTION", "")
 			t.Setenv("SEND_RETENTION", "")
 			t.Setenv("MAX_BOT_TOKEN", "test-token")
