@@ -6,12 +6,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
-	"net/http"
 	"strings"
 	"syscall"
-	"time"
-
-	"github.com/tupinumboor/go-logger"
 )
 
 func httpOutcome(status int, err error) string {
@@ -54,44 +50,4 @@ func maxLogPath(path string) string {
 	default:
 		return path
 	}
-}
-
-type loggedResponse struct {
-	http.ResponseWriter
-	status int
-}
-
-func (w *loggedResponse) WriteHeader(status int) {
-	if w.status == 0 {
-		w.status = status
-	}
-	w.ResponseWriter.WriteHeader(status)
-}
-func (w *loggedResponse) Write(p []byte) (int, error) {
-	if w.status == 0 {
-		w.WriteHeader(http.StatusOK)
-	}
-	return w.ResponseWriter.Write(p)
-}
-
-func logIncoming(mux *http.ServeMux) http.Handler {
-	if !logger.DebugEnabled() {
-		return mux
-	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		start := time.Now()
-		response := &loggedResponse{ResponseWriter: w}
-		mux.ServeHTTP(response, r)
-		pattern := r.Pattern
-		if _, path, found := strings.Cut(pattern, " "); found {
-			pattern = path
-		}
-		if pattern == "" {
-			pattern = "(unmatched route)"
-		}
-		if response.status == 0 {
-			response.status = http.StatusOK
-		}
-		logger.Debug("APP -> GATEWAY | %s %s -> HTTP %d (%s)", r.Method, pattern, response.status, time.Since(start).Round(time.Millisecond))
-	})
 }

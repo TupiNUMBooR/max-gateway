@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/tupinumboor/go-http-log"
 	"github.com/tupinumboor/go-logger"
 )
 
@@ -63,7 +64,16 @@ func run() error {
 	defer store.Close()
 	store.callbackRetention = callbackRetention
 	store.sendRetention = sendRetention
-	client := &http.Client{Timeout: 55 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	apiURL, _ := url.Parse(base)
+	apiPath := strings.TrimRight(apiURL.EscapedPath(), "/")
+	client := httplog.Client(&http.Client{Timeout: 55 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		httplog.WithPaths(apiURL.Hostname(), apiPath+"/updates", apiPath+"/messages", apiPath+"/uploads", apiPath+"/answers"),
+		httplog.WithRoutes(apiURL.Hostname(),
+			"POST "+apiPath+"/chats/{chat_id}/actions",
+			"GET "+apiPath+"/messages/{message_id}",
+			"GET "+apiPath+"/videos/{video_token}",
+		),
+	)
 	s := &service{store: store, max: maxClient{base: strings.TrimRight(base, "/"), token: token, http: client}, gatewayID: id, callback: callback, wake: make(chan struct{}, 1)}
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()

@@ -68,8 +68,10 @@ func (m maxClient) request(ctx context.Context, method, endpoint, media string, 
 				details += fmt.Sprintf(", retry in %s", retryDelay[0])
 			}
 		}
-		target, path, _ := strings.Cut(label, " | ")
-		logger.Debug("GATEWAY -> %s | %s %s -> %s (%s%s)", target, method, path, httpOutcome(result.status, result.err), time.Since(start).Round(time.Millisecond), details)
+		if details != "" || result.err != nil {
+			target, path, _ := strings.Cut(label, " | ")
+			logger.Debug("GATEWAY -> %s | %s %s -> %s (%s%s)", target, method, path, httpOutcome(result.status, result.err), time.Since(start).Round(time.Millisecond), details)
+		}
 	}()
 	client := m.http
 	download := label == "MAX | media download"

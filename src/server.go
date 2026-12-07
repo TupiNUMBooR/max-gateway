@@ -20,6 +20,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/tupinumboor/go-http-log"
 	"github.com/tupinumboor/go-logger"
 )
 
@@ -277,7 +278,7 @@ func (s *service) routes() http.Handler {
 	mux.HandleFunc("POST /v1/chats/{chat_id}/typing", s.action)
 	mux.HandleFunc("POST /v1/chats/{chat_id}/seen", s.action)
 	mux.HandleFunc("POST /v1/interactions/{interaction_id}/answer", s.answer)
-	return logIncoming(mux)
+	return httplog.Handler(mux)
 }
 
 func (s *service) send(w http.ResponseWriter, r *http.Request) {
