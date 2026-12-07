@@ -117,6 +117,8 @@ func TestCallbacksKeepOrderAndRetry(t *testing.T) {
 }
 
 func TestMultipartSendAndIncomingFile(t *testing.T) {
+	firstText := strings.Repeat("я", maxSendTextRunes)
+	const lastText = "Конец"
 	var upstream *httptest.Server
 	upstream = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -139,9 +141,24 @@ func TestMultipartSendAndIncomingFile(t *testing.T) {
 			}
 			io.WriteString(w, `{"photos":{"photo":{"token":"image-token"}}}`)
 		case "/messages":
-			data, _ := io.ReadAll(r.Body)
-			if !bytes.Contains(data, []byte(`"token":"image-token"`)) {
-				t.Error("missing upload token")
+			var sent struct {
+				Text        string
+				Attachments []maxAttachment
+			}
+			if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+				t.Error(err)
+				w.WriteHeader(400)
+				return
+			}
+			if sent.Text == lastText {
+				if len(sent.Attachments) != 0 {
+					t.Error("file repeated in the last part")
+				}
+				io.WriteString(w, `{"message":{"body":{"mid":"last"}}}`)
+				return
+			}
+			if (sent.Text != "" && sent.Text != firstText) || len(sent.Attachments) != 1 || !bytes.Contains(sent.Attachments[0].Payload, []byte(`"token":"image-token"`)) {
+				t.Error("file missing from the first part, or unexpected text")
 			}
 			io.WriteString(w, `{"message":{"body":{"mid":"photo"}}}`)
 		case "/download":
@@ -161,31 +178,37 @@ func TestMultipartSendAndIncomingFile(t *testing.T) {
 	}
 	defer store.Close()
 	s := &service{store: store, max: maxClient{base: upstream.URL, token: "test-token", http: upstream.Client()}}
-	var body bytes.Buffer
-	writer := multipart.NewWriter(&body)
-	header := textproto.MIMEHeader{}
-	header.Set("Content-Disposition", `form-data; name="message"`)
-	header.Set("Content-Type", "application/json")
-	p, err := writer.CreatePart(header)
-	if err != nil {
-		t.Fatal(err)
-	}
-	io.WriteString(p, `{"chat_id":"42","attachments":[{"part":"photo","filename":"photo.png","content_type":"image/png"}]}`)
-	p, err = writer.CreateFormFile("photo", "photo.png")
-	if err != nil {
-		t.Fatal(err)
-	}
-	io.WriteString(p, "image body")
-	if err = writer.Close(); err != nil {
-		t.Fatal(err)
-	}
-	request := httptest.NewRequest("POST", "/v1/messages", &body)
-	request.Header.Set("Content-Type", writer.FormDataContentType())
-	request.Header.Set("Idempotency-Key", "with-image")
-	result := httptest.NewRecorder()
-	s.routes().ServeHTTP(result, request)
-	if result.Code != 201 {
-		t.Fatalf("upload: %d %s", result.Code, result.Body)
+	for _, tc := range []struct{ key, text, want string }{
+		{"with-image", "", `{"message_ids":["photo"]}`},
+		{"with-image-and-long-text", firstText + lastText, `{"message_ids":["photo","last"]}`},
+	} {
+		var body bytes.Buffer
+		writer := multipart.NewWriter(&body)
+		header := textproto.MIMEHeader{}
+		header.Set("Content-Disposition", `form-data; name="message"`)
+		header.Set("Content-Type", "application/json")
+		p, err := writer.CreatePart(header)
+		if err != nil {
+			t.Fatal(err)
+		}
+		message := sendRequest{ChatID: "42", Text: tc.text, Attachments: []filePart{
+			{Part: "photo", Filename: "photo.png", ContentType: "image/png"},
+		}}
+		if err := json.NewEncoder(p).Encode(message); err != nil {
+			t.Fatal(err)
+		}
+		p, err = writer.CreateFormFile("photo", "photo.png")
+		if err != nil {
+			t.Fatal(err)
+		}
+		io.WriteString(p, "image body")
+		if err = writer.Close(); err != nil {
+			t.Fatal(err)
+		}
+		result := gatewayRequest(s.routes(), "POST", "/v1/messages", writer.FormDataContentType(), tc.key, body.String())
+		if result.Code != 201 || result.Body.String() != tc.want {
+			t.Fatalf("upload: %d %s", result.Code, result.Body)
+		}
 	}
 	data, media, err := s.prepareEvent(context.Background(), event{Type: "message_received", EventID: "incoming"}, []maxAttachment{attachment("image", map[string]string{"url": upstream.URL + "/download"})})
 	if err != nil || !strings.HasPrefix(media, "multipart/form-data;") || !bytes.Contains(data, []byte("download body")) {
@@ -203,6 +226,14 @@ func TestInterruptedSendBecomesUnknown(t *testing.T) {
 	if err != nil || !fresh {
 		t.Fatalf("reservation: %v", err)
 	}
+	fresh, _, _, _, err = store.reserve(context.Background(), "partial", "digest")
+	if err != nil || !fresh {
+		t.Fatalf("partial reservation: %v", err)
+	}
+	progress := unconfirmedDelivery("Message delivery could not be confirmed", []string{"first"})
+	if _, err = store.Exec("UPDATE sends_to_max SET body=? WHERE key='partial'", progress.bytes()); err != nil {
+		t.Fatal(err)
+	}
 	if err = store.Close(); err != nil {
 		t.Fatal(err)
 	}
@@ -214,5 +245,9 @@ func TestInterruptedSendBecomesUnknown(t *testing.T) {
 	fresh, _, status, body, err := store.reserve(context.Background(), "interrupted", "digest")
 	if err != nil || fresh || status != 504 || !bytes.Contains(body, []byte(`"delivery":"unknown"`)) {
 		t.Fatalf("unexpected result after restart: %d %s (%v)", status, body, err)
+	}
+	fresh, _, status, body, err = store.reserve(context.Background(), "partial", "digest")
+	if err != nil || fresh || status != 504 || !bytes.Equal(body, progress.bytes()) {
+		t.Fatalf("confirmed prefix missing after restart: %d %s (%v)", status, body, err)
 	}
 }

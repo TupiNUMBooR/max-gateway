@@ -24,9 +24,10 @@ import (
 )
 
 const (
-	maxBody = 64 << 20
-	maxFile = 20 << 20
-	maxJSON = 1 << 20
+	maxBody      = 64 << 20
+	maxFile      = 20 << 20
+	maxJSON      = 1 << 20
+	maxTextRunes = 4000
 )
 
 type service struct {
@@ -39,11 +40,12 @@ type service struct {
 }
 
 type apiError struct {
-	Code              string `json:"code"`
-	Message           string `json:"message"`
-	Delivery          string `json:"delivery,omitempty"`
-	RetryAfterSeconds int    `json:"retry_after_seconds,omitempty"`
-	AttachmentIndex   *int   `json:"attachment_index,omitempty"`
+	Code              string   `json:"code"`
+	Message           string   `json:"message"`
+	Delivery          string   `json:"delivery,omitempty"`
+	RetryAfterSeconds int      `json:"retry_after_seconds,omitempty"`
+	AttachmentIndex   *int     `json:"attachment_index,omitempty"`
+	IDs               []string `json:"message_ids,omitempty"`
 }
 type apiResult struct {
 	Status int       `json:"-"`
@@ -200,9 +202,6 @@ func parseSend(w http.ResponseWriter, r *http.Request) (sendRequest, apiResult) 
 	if !chatNumber(req.ChatID) || (strings.TrimSpace(req.Text) == "" && len(req.Attachments) == 0) || !validButtons(req.Buttons) {
 		return req, invalid()
 	}
-	if utf8.RuneCountInString(req.Text) > 4000 {
-		return req, problem(422, "message_unsupported", "MAX text limit is 4000 characters", "not_sent")
-	}
 	count := len(req.Attachments)
 	if len(req.Buttons) > 0 {
 		count++
@@ -309,7 +308,12 @@ func (s *service) send(w http.ResponseWriter, r *http.Request) {
 		case old != digest:
 			problem(409, "idempotency_conflict", "Key already used with different content", "unknown").write(w, true)
 		case status == 0:
-			problem(409, "request_in_progress", "Request is still running", "unknown").write(w, true)
+			running := problem(409, "request_in_progress", "Request is still running", "unknown")
+			var progress apiResult
+			if json.Unmarshal(body, &progress) == nil && progress.Error != nil {
+				running.Error.IDs = progress.Error.IDs
+			}
+			running.write(w, true)
 		default:
 			var cached apiResult
 			if json.Unmarshal(body, &cached) == nil && cached.Error != nil && cached.Error.RetryAfterSeconds > 0 {
@@ -321,7 +325,7 @@ func (s *service) send(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Minute)
 	defer cancel()
-	out = s.sendMAX(ctx, req)
+	out = s.sendMAX(ctx, key, req)
 	if out.Error != nil {
 		logger.Error("Send to MAX failed: %s (%s)", out.Error.Code, out.Error.Delivery)
 	} else {
@@ -335,58 +339,14 @@ func (s *service) send(w http.ResponseWriter, r *http.Request) {
 	defer stop()
 	if _, err = s.store.ExecContext(save, "UPDATE sends_to_max SET status=?,body=?,finished=? WHERE key=?", out.Status, out.bytes(), time.Now().Unix(), key); err != nil {
 		logger.Error("could not save send result: %v", err)
-		problem(504, "delivery_unknown", "Could not save send result", "unknown").write(w, true)
+		ids := out.IDs
+		if out.Error != nil {
+			ids = out.Error.IDs
+		}
+		unconfirmedDelivery("Could not save send result", ids).write(w, true)
 		return
 	}
 	out.write(w, true)
-}
-
-func (s *service) sendMAX(ctx context.Context, req sendRequest) apiResult {
-	body := map[string]any{}
-	if req.Text != "" {
-		body["text"] = req.Text
-	}
-	if req.ReplyTo != "" {
-		body["link"] = map[string]string{"type": "reply", "mid": req.ReplyTo}
-	}
-	attachments := make([]maxAttachment, 0, len(req.Attachments)+1)
-	for i, f := range req.Attachments {
-		a, out := s.max.upload(ctx, f)
-		if out.Status != 0 {
-			out.Error.AttachmentIndex = &i
-			return out
-		}
-		attachments = append(attachments, a)
-	}
-	if len(req.Buttons) > 0 {
-		attachments = append(attachments, keyboard(req.Buttons))
-	}
-	if len(attachments) > 0 {
-		body["attachments"] = attachments
-	}
-	for attempt := 0; ; attempt++ {
-		delay := time.Duration(0)
-		if attempt < 3 {
-			delay = time.Duration(1<<attempt) * time.Second
-		}
-		res := s.max.call(ctx, "POST", "/messages", query("chat_id", req.ChatID), body, delay)
-		if res.ok() {
-			var reply struct{ Message maxMessage }
-			if json.Unmarshal(res.body, &reply) == nil && reply.Message.Body.MID != "" {
-				return apiResult{Status: 201, IDs: []string{reply.Message.Body.MID}}
-			}
-		}
-		if res.status == 400 && res.code() == "attachment.not.ready" {
-			if delay > 0 && pause(ctx, delay) {
-				continue
-			}
-			return problem(502, "upstream_error", "MAX has not processed the attachment", "not_sent")
-		}
-		if res.err != nil || res.status < 400 || res.status >= 500 || res.status == 408 {
-			return problem(504, "delivery_unknown", "MAX did not confirm message delivery", "unknown")
-		}
-		return platformError(res, false)
-	}
 }
 
 func emptyRequest(r *http.Request) bool {
@@ -501,7 +461,7 @@ func (s *service) edit(w http.ResponseWriter, r *http.Request) {
 				invalid().write(w, false)
 				return
 			}
-			if utf8.RuneCountInString(value) > 4000 {
+			if utf8.RuneCountInString(value) > maxTextRunes {
 				problem(422, "message_unsupported", "MAX text limit is 4000 characters", "").write(w, false)
 				return
 			}

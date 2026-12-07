@@ -4,10 +4,12 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -28,7 +30,6 @@ func TestSendValidation(t *testing.T) {
 		{"unknown field", "application/json", "key", `{"chat_id":"42","text":"hello","unknown":true}`, 400, "invalid_request"},
 		{"blank text", "application/json", "key", `{"chat_id":"42","text":"  "}`, 400, "invalid_request"},
 		{"JSON attachments", "application/json", "key", `{"chat_id":"42","text":"hello","attachments":[{"part":"file"}]}`, 400, "invalid_request"},
-		{"text limit", "application/json", "key", `{"chat_id":"42","text":"` + strings.Repeat("я", 4001) + `"}`, 422, "message_unsupported"},
 		{"empty row", "application/json", "key", `{"chat_id":"42","text":"hello","buttons":[[]]}`, 400, "invalid_request"},
 		{"blank label", "application/json", "key", `{"chat_id":"42","text":"hello","buttons":[[{"type":"action","text":" ","payload":"go"}]]}`, 400, "invalid_request"},
 		{"missing payload", "application/json", "key", `{"chat_id":"42","text":"hello","buttons":[[{"type":"action","text":"Go"}]]}`, 400, "invalid_request"},
@@ -40,6 +41,101 @@ func TestSendValidation(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			r := gatewayRequest(handler, "POST", "/v1/messages", tc.media, tc.key, tc.body)
 			checkAPIResult(t, r, tc.status, tc.code, "not_sent")
+		})
+	}
+}
+
+func TestSplitMAXText(t *testing.T) {
+	longWord := strings.Repeat("я", 3500)
+	paragraph := strings.Repeat("я", 2400) + "\r\n \r\n"
+	line := strings.Repeat("я", 2600) + "\n"
+	word := strings.Repeat("я", 2800) + "\u00a0"
+	for _, tc := range []struct {
+		name, text string
+		want       []string
+	}{
+		{"exact limit", longWord, []string{longWord}},
+		{"paragraph before later line", paragraph + "Next line\n" + strings.Repeat("я", 2000), []string{paragraph, "Next line\n" + strings.Repeat("я", 2000)}},
+		{"line before later word", line + "Next word " + strings.Repeat("я", 2000), []string{line, "Next word " + strings.Repeat("я", 2000)}},
+		{"word", word + strings.Repeat("я", 2000), []string{word, strings.Repeat("я", 2000)}},
+		{"long Unicode word", longWord + "ю", []string{longWord, "ю"}},
+		{"no whitespace-only message", longWord + strings.Repeat(" ", 3501), []string{longWord}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := splitMAXText(tc.text); !slices.Equal(got, tc.want) {
+				t.Fatalf("split into %d parts, want %d with the expected boundaries", len(got), len(tc.want))
+			}
+		})
+	}
+}
+
+func TestSendLongTextOnce(t *testing.T) {
+	first := strings.Repeat("я", 2500) + "\n\n"
+	last := strings.Repeat("ю", 2500)
+	const link = `{"type":"reply","mid":"parent"}`
+	const buttons = `[[{"type":"action","text":"Go","payload":"go"}]]`
+	s := service{store: testStore(t), max: scriptedMAX(t,
+		maxExchange{method: "POST", path: "/messages", query: "chat_id=42", status: 200,
+			request:  `{"text":` + strconv.Quote(first) + `,"link":` + link + `}`,
+			response: `{"message":{"body":{"mid":"first"}}}`},
+		maxExchange{method: "POST", path: "/messages", query: "chat_id=42", status: 200,
+			request:  `{"text":` + strconv.Quote(last) + `,"attachments":[{"type":"inline_keyboard","payload":{"buttons":[[{"type":"callback","text":"Go","payload":"go"}]]},"filename":""}]}`,
+			response: `{"message":{"body":{"mid":"last"}}}`},
+	)}
+	handler := s.routes()
+	body := `{"chat_id":"42","text":` + strconv.Quote(first+last) + `,"reply_to":"parent","buttons":` + buttons + `}`
+	for range 2 {
+		response := gatewayRequest(handler, "POST", "/v1/messages", "application/json", "long-key", body)
+		checkAPIResult(t, response, 201, "", "")
+		if got := response.Body.String(); got != `{"message_ids":["first","last"]}` {
+			t.Fatalf("unexpected send result %s", got)
+		}
+	}
+}
+
+func TestSendLongTextCachesConfirmedPrefix(t *testing.T) {
+	first := strings.Repeat("я", maxSendTextRunes)
+	next := strings.Repeat("ю", maxSendTextRunes)
+	body := `{"chat_id":"42","text":` + strconv.Quote(first+next+"last") + `}`
+	for _, tc := range []struct {
+		name, code, delivery string
+		upstream, status     int
+	}{
+		{"rejected", "partial_delivery", "partial", 429, 502},
+		{"uncertain", "delivery_unknown", "unknown", 503, 504},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := service{store: testStore(t), max: scriptedMAX(t,
+				maxExchange{method: "POST", path: "/messages", query: "chat_id=42", request: `{"text":` + strconv.Quote(first) + `}`,
+					status: 200, response: `{"message":{"body":{"mid":"first"}}}`},
+				maxExchange{method: "POST", path: "/messages", query: "chat_id=42", request: `{"text":` + strconv.Quote(next) + `}`,
+					status: tc.upstream, headers: http.Header{"Retry-After": {"60"}}},
+			)}
+			handler := s.routes()
+			base := s.max.http.Transport
+			calls := 0
+			s.max.http.Transport = testTransport(func(r *http.Request) (*http.Response, error) {
+				calls++
+				if calls == 2 {
+					response := gatewayRequest(handler, "POST", "/v1/messages", "application/json", "prefix-key", body)
+					checkAPIResult(t, response, 409, "request_in_progress", "unknown")
+					if !strings.Contains(response.Body.String(), `"message_ids":["first"]`) {
+						t.Fatalf("confirmed prefix missing during send: %s", response.Body)
+					}
+				}
+				return base.RoundTrip(r)
+			})
+			for range 2 {
+				response := gatewayRequest(handler, "POST", "/v1/messages", "application/json", "prefix-key", body)
+				checkAPIResult(t, response, tc.status, tc.code, tc.delivery)
+				var result apiResult
+				if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil || !slices.Equal(result.Error.IDs, []string{"first"}) {
+					t.Fatalf("confirmed prefix missing after failure: %s", response.Body)
+				}
+				if tc.upstream == 429 && response.Header().Get("Retry-After") != "60" {
+					t.Fatalf("Retry-After missing after rate limit: %s", response.Body)
+				}
+			}
 		})
 	}
 }

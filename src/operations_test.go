@@ -141,6 +141,7 @@ func TestEditAndDeleteMessage(t *testing.T) {
 	const withMedia = `{"recipient":{"chat_id":-42},"body":{"mid":"id/1","attachments":[{"type":"image","payload":{"token":"image-token"}},{"type":"inline_keyboard","payload":{}}]}}`
 	const missing = `{"code":"message.not.found"}`
 	const buttons = `{"buttons":[[{"type":"action","text":"Go","payload":"go"},{"type":"link","text":"Site","url":"https://example.test"}]]}`
+	textAtLimit := `{"text":"` + strings.Repeat("я", 4000) + `"}`
 	lookup := func(status int, response string) maxExchange {
 		return maxExchange{method: "GET", path: "/messages/id%2F1", status: status, response: response}
 	}
@@ -156,6 +157,7 @@ func TestEditAndDeleteMessage(t *testing.T) {
 		max                []maxExchange
 	}{
 		{"text only", "PATCH", `{"text":""}`, 204, "", []maxExchange{lookup(200, withMedia), change("PUT", `{"text":""}`, 204, "")}},
+		{"text at limit", "PATCH", textAtLimit, 204, "", []maxExchange{lookup(200, message), change("PUT", textAtLimit, 204, "")}},
 		{"replace keyboard and preserve image", "PATCH", buttons, 204, "", []maxExchange{lookup(200, withMedia), change("PUT", `{"attachments":[{"type":"image","payload":{"token":"image-token"},"filename":""},{"type":"inline_keyboard","payload":{"buttons":[[{"type":"callback","text":"Go","payload":"go"},{"type":"link","text":"Site","url":"https://example.test"}]]},"filename":""}]}`, 200, `{"success":true}`)}},
 		{"remove keyboard", "PATCH", `{"buttons":[]}`, 204, "", []maxExchange{lookup(200, withMedia), change("PUT", `{"attachments":[{"type":"image","payload":{"token":"image-token"},"filename":""}]}`, 204, "")}},
 		{"cannot preserve attachment", "PATCH", buttons, 422, "message_unsupported", []maxExchange{lookup(200, strings.Replace(withMedia, "image-token", "", 1))}},

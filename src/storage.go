@@ -36,8 +36,8 @@ PRAGMA busy_timeout=5000;`)
 		err = migrateStore(db)
 	}
 	if err == nil {
-		unknown := problem(504, "delivery_unknown", "Message delivery could not be confirmed", "unknown")
-		_, err = db.Exec("UPDATE sends_to_max SET status=?, body=?, finished=? WHERE status=0", unknown.Status, unknown.bytes(), time.Now().Unix())
+		unknown := unconfirmedDelivery("Message delivery could not be confirmed", nil)
+		_, err = db.Exec("UPDATE sends_to_max SET status=?, body=COALESCE(body,?), finished=? WHERE status=0", unknown.Status, unknown.bytes(), time.Now().Unix())
 	}
 	if err != nil {
 		db.Close()
