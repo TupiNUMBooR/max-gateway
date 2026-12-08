@@ -100,7 +100,6 @@ func run() error {
 	server := &http.Server{Addr: ":8080", Handler: s.routes(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 2 * time.Minute, IdleTimeout: 60 * time.Second}
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
-	logger.Info("Listening inside container on :8080")
 	select {
 	case err = <-done:
 	case <-ctx.Done():
@@ -117,7 +116,6 @@ func run() error {
 	}
 	<-workers
 	<-workers
-	logger.Info("Stopped max-gateway (version=%s)", version)
 	if errors.Is(err, http.ErrServerClosed) {
 		return nil
 	}
