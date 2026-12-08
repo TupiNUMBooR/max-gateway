@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"mime"
 	"mime/multipart"
+	"net/http"
 	"net/textproto"
 	"net/url"
 	"path"
@@ -151,24 +152,55 @@ func pause(ctx context.Context, d time.Duration) bool {
 }
 
 func (s *service) poll(ctx context.Context) {
+	const initialDelay = 5 * time.Second
+	delay := initialDelay
 	for ctx.Err() == nil {
-		if err := s.pollOnce(ctx); err != nil && ctx.Err() == nil {
-			logger.Error("MAX polling failed: %v", err)
-			pause(ctx, 3*time.Second)
+		err := s.pollOnce(ctx)
+		if err == nil {
+			delay = initialDelay
+			continue
 		}
+		if ctx.Err() != nil {
+			return
+		}
+		waitFor := delay
+		var limited *pollRateLimit
+		if errors.As(err, &limited) {
+			waitFor = max(waitFor, limited.delay)
+		}
+		logger.Error("MAX polling failed: %v; retry in %s", err, waitFor)
+		pause(ctx, waitFor)
+		delay = min(delay*2, time.Minute)
 	}
 }
+
+type pollRateLimit struct {
+	delay time.Duration
+}
+
+func (*pollRateLimit) Error() string { return "MAX updates: HTTP 429" }
 
 func (s *service) pollOnce(ctx context.Context) error {
 	marker, err := s.store.marker(ctx)
 	if err != nil {
 		return err
 	}
-	q := url.Values{"timeout": {"30"}, "limit": {"100"}, "types": {"message_created,message_edited,message_removed,message_callback"}}
+	q := url.Values{"timeout": {"60"}, "limit": {"100"}, "types": {"message_created,message_edited,message_removed,message_callback"}}
 	if marker != "" {
 		q.Set("marker", marker)
 	}
-	res := s.max.call(ctx, "GET", "/updates", q, nil)
+	pollClient := s.max
+	httpClient := *pollClient.http
+	httpClient.Timeout = 75 * time.Second
+	pollClient.http = &httpClient
+	res := pollClient.call(ctx, "GET", "/updates", q, nil)
+	if res.status == http.StatusTooManyRequests {
+		seconds := retryAfter(res.header.Get("Retry-After"))
+		if seconds == 0 {
+			seconds = 30
+		}
+		return &pollRateLimit{delay: time.Duration(seconds) * time.Second}
+	}
 	if !res.ok() {
 		return fmt.Errorf("MAX updates: %s", httpOutcome(res.status, res.err))
 	}

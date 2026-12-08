@@ -29,7 +29,7 @@ func testStore(t *testing.T) *storage {
 }
 
 func TestPollAndDeliverUpdates(t *testing.T) {
-	const query = "limit=100&timeout=30&types=message_created%2Cmessage_edited%2Cmessage_removed%2Cmessage_callback"
+	const query = "limit=100&timeout=60&types=message_created%2Cmessage_edited%2Cmessage_removed%2Cmessage_callback"
 	const created = `{"update_type":"message_created","message":{"recipient":{"chat_id":-42,"chat_type":"chat"},"sender":{"user_id":7},"body":{"mid":"m1","text":"new"},"link":{"type":"reply","message":{"mid":"m0"}}}}`
 	const edited = `{"update_type":"message_edited","timestamp":81,"message":{"recipient":{"chat_id":-42,"chat_type":"chat"},"body":{"mid":"m1"}}}`
 	const removed = `{"update_type":"message_removed","chat_id":-42,"post_id":"m1"}`
@@ -41,7 +41,7 @@ func TestPollAndDeliverUpdates(t *testing.T) {
 		store: testStore(t), gatewayID: "max-main", wake: make(chan struct{}, 1),
 		max: scriptedMAX(t,
 			maxExchange{method: "GET", path: "/updates", query: query, status: 200, response: batch},
-			maxExchange{method: "GET", path: "/updates", query: "limit=100&marker=9007199254740993&timeout=30&types=message_created%2Cmessage_edited%2Cmessage_removed%2Cmessage_callback", status: 200, response: `{"marker":9007199254740994,"updates":[` + created + `]}`},
+			maxExchange{method: "GET", path: "/updates", query: "limit=100&marker=9007199254740993&timeout=60&types=message_created%2Cmessage_edited%2Cmessage_removed%2Cmessage_callback", status: 200, response: `{"marker":9007199254740994,"updates":[` + created + `]}`},
 		),
 	}
 	for range 2 {
@@ -108,13 +108,15 @@ func TestPollFailureKeepsCursor(t *testing.T) {
 		status                    int
 	}{
 		{"MAX unavailable", "", "HTTP 503", 503},
+		{"MAX rate limited", "", "HTTP 429", 429},
 		{"missing updates", `{"marker":99}`, "unexpected MAX updates response", 200},
 		{"empty batch", `{"marker":12,"updates":[]}`, "", 200},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 			s := service{store: testStore(t), wake: make(chan struct{}, 1), max: scriptedMAX(t, maxExchange{
-				method: "GET", path: "/updates", query: "limit=100&marker=12&timeout=30&types=message_created%2Cmessage_edited%2Cmessage_removed%2Cmessage_callback", status: tc.status, response: tc.response,
+				method: "GET", path: "/updates", query: "limit=100&marker=12&timeout=60&types=message_created%2Cmessage_edited%2Cmessage_removed%2Cmessage_callback", status: tc.status, response: tc.response,
+				headers: http.Header{"Retry-After": []string{"120"}},
 			})}
 			if err := s.store.ingest(ctx, "12", nil); err != nil {
 				t.Fatal(err)
@@ -126,6 +128,12 @@ func TestPollFailureKeepsCursor(t *testing.T) {
 				}
 			} else if err == nil || !strings.Contains(err.Error(), tc.errorText) || len(s.wake) != 0 {
 				t.Fatalf("failed poll: %v, wake count %d", err, len(s.wake))
+			}
+			if tc.status == http.StatusTooManyRequests {
+				var limited *pollRateLimit
+				if !errors.As(err, &limited) || limited.delay != 2*time.Minute {
+					t.Fatalf("rate limit = %#v, want a two-minute delay", err)
+				}
 			}
 			if marker, err := s.store.marker(ctx); err != nil || marker != "12" {
 				t.Fatalf("cursor changed to %q: %v", marker, err)
