@@ -15,7 +15,12 @@ import (
 const maxSendTextRunes = 3500
 
 func (s *service) sendMAX(ctx context.Context, key string, req sendRequest) apiResult {
-	parts := splitMAXText(req.Text)
+	var parts []string
+	if req.TextFormat == formatMarkdown && strings.TrimSpace(req.Text) != "" {
+		parts = parseMAXMarkdown(req.Text).split(maxSendTextRunes)
+	} else {
+		parts = splitMAXText(req.Text)
+	}
 	files := make([]maxAttachment, 0, len(req.Attachments)+1)
 	for i, f := range req.Attachments {
 		a, out := s.max.upload(ctx, f)
@@ -31,6 +36,9 @@ func (s *service) sendMAX(ctx context.Context, key string, req sendRequest) apiR
 		body := map[string]any{}
 		if part != "" {
 			body["text"] = part
+			if req.TextFormat == formatMarkdown {
+				body["format"] = "html"
+			}
 		}
 		var attachments []maxAttachment
 		if i == 0 {

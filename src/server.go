@@ -94,6 +94,7 @@ type filePart struct {
 type sendRequest struct {
 	ChatID      string     `json:"chat_id"`
 	Text        string     `json:"text,omitempty"`
+	TextFormat  textFormat `json:"text_format,omitempty"`
 	ReplyTo     string     `json:"reply_to,omitempty"`
 	Buttons     [][]button `json:"buttons,omitempty"`
 	Attachments []filePart `json:"attachments,omitempty"`
@@ -203,6 +204,9 @@ func parseSend(w http.ResponseWriter, r *http.Request) (sendRequest, apiResult) 
 	}
 	if !chatNumber(req.ChatID) || (strings.TrimSpace(req.Text) == "" && len(req.Attachments) == 0) || !validButtons(req.Buttons) {
 		return req, invalid()
+	}
+	if req.TextFormat == formatPlain {
+		req.TextFormat = "" // Explicit and implicit plain text share the same idempotency hash.
 	}
 	count := len(req.Attachments)
 	if len(req.Buttons) > 0 {
@@ -452,8 +456,12 @@ func (s *service) edit(w http.ResponseWriter, r *http.Request) {
 			out.write(w, false)
 			return
 		}
-		var fields struct{ Text, Buttons json.RawMessage }
-		if decode(data, &fields) != nil || (fields.Text == nil && fields.Buttons == nil) {
+		var fields struct {
+			Text, Buttons json.RawMessage
+			TextFormat    textFormat `json:"text_format"`
+		}
+		if decode(data, &fields) != nil || (fields.Text == nil && fields.Buttons == nil) ||
+			(fields.Text == nil && fields.TextFormat != "") {
 			invalid().write(w, false)
 			return
 		}
@@ -463,8 +471,13 @@ func (s *service) edit(w http.ResponseWriter, r *http.Request) {
 				invalid().write(w, false)
 				return
 			}
+			if fields.TextFormat == formatMarkdown && value != "" {
+				formatted := parseMAXMarkdown(value)
+				value = formatted.html()
+				body["format"] = "html"
+			}
 			if utf8.RuneCountInString(value) > maxTextRunes {
-				problem(422, "message_unsupported", "MAX text limit is 4000 characters", "").write(w, false)
+				problem(400, "invalid_request", "MAX text limit is 4000 characters", "").write(w, false)
 				return
 			}
 			body["text"] = value

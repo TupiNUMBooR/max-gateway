@@ -29,6 +29,8 @@ func TestSendValidation(t *testing.T) {
 		{"missing media", "", "key", "hello", 415, "unsupported_media_type"},
 		{"unknown field", "application/json", "key", `{"chat_id":"42","text":"hello","unknown":true}`, 400, "invalid_request"},
 		{"blank text", "application/json", "key", `{"chat_id":"42","text":"  "}`, 400, "invalid_request"},
+		{"unknown text format", "application/json", "key", `{"chat_id":"42","text":"hello","text_format":"html"}`, 400, "invalid_request"},
+		{"null text format", "application/json", "key", `{"chat_id":"42","text":"hello","text_format":null}`, 400, "invalid_request"},
 		{"JSON attachments", "application/json", "key", `{"chat_id":"42","text":"hello","attachments":[{"part":"file"}]}`, 400, "invalid_request"},
 		{"empty row", "application/json", "key", `{"chat_id":"42","text":"hello","buttons":[[]]}`, 400, "invalid_request"},
 		{"blank label", "application/json", "key", `{"chat_id":"42","text":"hello","buttons":[[{"type":"action","text":" ","payload":"go"}]]}`, 400, "invalid_request"},
@@ -43,6 +45,23 @@ func TestSendValidation(t *testing.T) {
 			checkAPIResult(t, r, tc.status, tc.code, "not_sent")
 		})
 	}
+}
+
+func TestSendMarkdown(t *testing.T) {
+	s := service{store: testStore(t), max: scriptedMAX(t,
+		maxExchange{method: "POST", path: "/messages", query: "chat_id=42", status: 200,
+			request:  `{"format":"html","text":"<b>Hello</b> &amp; <a href=\"https://example.test\">docs</a>"}`,
+			response: `{"message":{"body":{"mid":"formatted"}}}`},
+	)}
+	h := s.routes()
+	body := `{"chat_id":"42","text":"**Hello** & [docs](https://example.test)","text_format":"markdown"}`
+	for range 2 {
+		response := gatewayRequest(h, "POST", "/v1/messages", "application/json", "formatted-key", body)
+		checkAPIResult(t, response, 201, "", "")
+	}
+	response := gatewayRequest(h, "POST", "/v1/messages", "application/json", "formatted-key",
+		strings.Replace(body, `"markdown"`, `"plain"`, 1))
+	checkAPIResult(t, response, 409, "idempotency_conflict", "unknown")
 }
 
 func TestSplitMAXText(t *testing.T) {

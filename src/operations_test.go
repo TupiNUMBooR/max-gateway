@@ -158,6 +158,7 @@ func TestEditAndDeleteMessage(t *testing.T) {
 	}{
 		{"text only", "PATCH", `{"text":""}`, 204, "", []maxExchange{lookup(200, withMedia), change("PUT", `{"text":""}`, 204, "")}},
 		{"text at limit", "PATCH", textAtLimit, 204, "", []maxExchange{lookup(200, message), change("PUT", textAtLimit, 204, "")}},
+		{"markdown edit", "PATCH", `{"text":"**Готово**","text_format":"markdown"}`, 204, "", []maxExchange{lookup(200, message), change("PUT", `{"text":"<b>Готово</b>","format":"html"}`, 204, "")}},
 		{"replace keyboard and preserve image", "PATCH", buttons, 204, "", []maxExchange{lookup(200, withMedia), change("PUT", `{"attachments":[{"type":"image","payload":{"token":"image-token"},"filename":""},{"type":"inline_keyboard","payload":{"buttons":[[{"type":"callback","text":"Go","payload":"go"},{"type":"link","text":"Site","url":"https://example.test"}]]},"filename":""}]}`, 200, `{"success":true}`)}},
 		{"remove keyboard", "PATCH", `{"buttons":[]}`, 204, "", []maxExchange{lookup(200, withMedia), change("PUT", `{"attachments":[{"type":"image","payload":{"token":"image-token"},"filename":""}]}`, 204, "")}},
 		{"cannot preserve attachment", "PATCH", buttons, 422, "message_unsupported", []maxExchange{lookup(200, strings.Replace(withMedia, "image-token", "", 1))}},
@@ -172,7 +173,9 @@ func TestEditAndDeleteMessage(t *testing.T) {
 		{"no edit fields", "PATCH", "{}", 400, "invalid_request", nil},
 		{"null text", "PATCH", `{"text":null}`, 400, "invalid_request", nil},
 		{"null buttons", "PATCH", `{"buttons":null}`, 400, "invalid_request", nil},
-		{"text limit", "PATCH", `{"text":"` + strings.Repeat("я", 4001) + `"}`, 422, "message_unsupported", nil},
+		{"format without text", "PATCH", `{"buttons":[],"text_format":"plain"}`, 400, "invalid_request", nil},
+		{"text limit", "PATCH", `{"text":"` + strings.Repeat("я", 4001) + `"}`, 400, "invalid_request", nil},
+		{"rendered markdown limit", "PATCH", `{"text_format":"markdown","text":"**` + strings.Repeat("я", 3994) + `**"}`, 400, "invalid_request", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := service{max: scriptedMAX(t, tc.max...)}
