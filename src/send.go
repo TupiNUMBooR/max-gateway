@@ -4,6 +4,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"strings"
 	"time"
 	"unicode"
@@ -31,6 +32,10 @@ func (s *service) sendMAX(ctx context.Context, key string, req sendRequest) apiR
 		files = append(files, a)
 	}
 
+	params := query("chat_id", req.ChatID)
+	if req.LinkPreview == "disabled" {
+		params.Set("disable_link_preview", "true")
+	}
 	ids := make([]string, 0, len(parts))
 	for i, part := range parts {
 		body := map[string]any{}
@@ -54,7 +59,7 @@ func (s *service) sendMAX(ctx context.Context, key string, req sendRequest) apiR
 		if len(attachments) > 0 {
 			body["attachments"] = attachments
 		}
-		id, out := s.sendMAXPart(ctx, req.ChatID, body)
+		id, out := s.sendMAXPart(ctx, params, body)
 		if out.Error != nil {
 			if len(ids) != 0 && out.Error.Delivery == "not_sent" {
 				out.Status = 502
@@ -80,7 +85,7 @@ func (s *service) sendMAX(ctx context.Context, key string, req sendRequest) apiR
 	return apiResult{Status: 201, IDs: ids}
 }
 
-func (s *service) sendMAXPart(ctx context.Context, chatID string, body map[string]any) (string, apiResult) {
+func (s *service) sendMAXPart(ctx context.Context, params url.Values, body map[string]any) (string, apiResult) {
 	if ctx.Err() != nil {
 		return "", problem(502, "upstream_error", "Send deadline reached before calling MAX", "not_sent")
 	}
@@ -89,7 +94,7 @@ func (s *service) sendMAXPart(ctx context.Context, chatID string, body map[strin
 		if attempt < 3 {
 			delay = time.Duration(1<<attempt) * time.Second
 		}
-		res := s.max.call(ctx, "POST", "/messages", query("chat_id", chatID), body, delay)
+		res := s.max.call(ctx, "POST", "/messages", params, body, delay)
 		if res.ok() {
 			var reply struct{ Message maxMessage }
 			if json.Unmarshal(res.body, &reply) == nil && reply.Message.Body.MID != "" {

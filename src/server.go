@@ -95,6 +95,7 @@ type sendRequest struct {
 	ChatID      string     `json:"chat_id"`
 	Text        string     `json:"text,omitempty"`
 	TextFormat  textFormat `json:"text_format,omitempty"`
+	LinkPreview string     `json:"link_preview,omitempty"`
 	ReplyTo     string     `json:"reply_to,omitempty"`
 	Buttons     [][]button `json:"buttons,omitempty"`
 	Attachments []filePart `json:"attachments,omitempty"`
@@ -203,6 +204,9 @@ func parseSend(w http.ResponseWriter, r *http.Request) (sendRequest, apiResult) 
 		return req, badMedia()
 	}
 	if !chatNumber(req.ChatID) || (strings.TrimSpace(req.Text) == "" && len(req.Attachments) == 0) || !validButtons(req.Buttons) {
+		return req, invalid()
+	}
+	if req.LinkPreview != "" && req.LinkPreview != "disabled" {
 		return req, invalid()
 	}
 	if req.TextFormat == formatPlain {
