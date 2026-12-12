@@ -7,6 +7,7 @@ import argparse
 import json
 import os
 import re
+import shlex
 import signal
 import subprocess
 import sys
@@ -14,6 +15,7 @@ from email import policy
 from email.parser import BytesParser
 from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
 from urllib.error import HTTPError
 from urllib.parse import quote
@@ -197,6 +199,25 @@ def compose_environment():
     return environment
 
 
+def load_test_settings():
+    names = ("TEST_CHAT_ID", "TEST_GATEWAY_URL", "TEST_INTERACTION_ID")
+    settings = {name: os.environ.get(name, "") for name in names}
+    try:
+        lines = Path(".env").read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return settings
+    for line in lines:
+        name, separator, value = line.partition("=")
+        name = re.sub(r"^export[ \t]+", "", name.strip())
+        if not separator or name not in settings:
+            continue
+        if value.lstrip().startswith(("'", '"')):
+            settings[name] = shlex.split(value, comments=True)[0]
+        else:
+            settings[name] = re.split(r"[ \t]+#", value, maxsplit=1)[0].strip()
+    return settings
+
+
 def callback_port(url):
     match = re.fullmatch(
         r"http://(?:host\.docker\.internal|localhost|127\.0\.0\.1)(?::([0-9]{1,5}))?" + CALLBACK_PATH,
@@ -225,6 +246,7 @@ def main():
     try:
         environment = compose_environment()
         port = callback_port(environment.get("MESSENGER_CALLBACK_URL"))
+        test_settings = load_test_settings() if args.send else {}
     except subprocess.CalledProcessError as error:
         return error.returncode
     except (OSError, KeyError, TypeError, ValueError) as error:
@@ -241,7 +263,7 @@ def main():
             listener = Thread(target=server.serve_forever, daemon=True)
             listener.start()
             try:
-                send_tests({**os.environ, **environment})
+                send_tests(test_settings)
                 print("Приёмник продолжает работу. Для остановки нажми Ctrl+C.", flush=True)
                 listener.join()
             finally:

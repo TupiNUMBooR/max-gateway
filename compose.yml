@@ -7,15 +7,14 @@ services:
         VERSION: ${VERSION:-dev}
     image: max-gateway:${VERSION:-dev}
     restart: unless-stopped
-    env_file:
-      - .env
     environment:
+      MAX_BOT_TOKEN: ${MAX_BOT_TOKEN:?}
       GATEWAY_ID: max-main
-      MAX_DOWNLOAD_FILE_MIB: ${MAX_DOWNLOAD_FILE_MIB:-20}
       MESSENGER_CALLBACK_URL: http://host.docker.internal:17022/v1/events/messenger
+      MAX_DOWNLOAD_FILE_MIB: ${MAX_DOWNLOAD_FILE_MIB:-20}
       CALLBACK_RETENTION: "24h"
       SEND_RETENTION: "24h"
-      DEBUG_LOGS: "true"
+      DEBUG_LOGS: ${DEBUG_LOGS:-false}
     volumes:
       - ./data:/data
     ports:
