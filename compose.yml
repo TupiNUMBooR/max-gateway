@@ -15,6 +15,7 @@ services:
       CALLBACK_RETENTION: "24h"
       SEND_RETENTION: "24h"
       DEBUG_LOGS: ${DEBUG_LOGS:-false}
+    user: "${USER_ID:-0}:${GROUP_ID:-0}"
     volumes:
       - ./data:/data
     ports:
